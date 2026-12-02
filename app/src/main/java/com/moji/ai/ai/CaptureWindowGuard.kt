@@ -263,6 +263,7 @@ object CaptureWindowGuard {
         "交易关闭", "交易已关闭", "订单关闭", "订单已关闭",
         "订单已取消", "订单取消", "交易已取消", "支付已取消", "付款已取消", "取消成功",
         "支付失败", "付款失败", "转账失败", "交易失败",
+        "订单退款中", "商家正在处理您的退款申请", "正在处理您的退款申请", "退款申请待商家处理", "等待商家处理退款",
         "退款处理中", "退款申请中", "退款审核中", "退款受理中", "退款进行中", "正在退款", "退款失败",
         "退单处理中", "退单申请中",
         "转账过期退还通知", "已退还"
@@ -355,22 +356,22 @@ object CaptureWindowGuard {
 
     private val LIVE_COMPLETION_STATUS_KEYWORDS = listOf(
         "支付成功", "付款成功", "拼单成功", "扣款成功", "转账成功", "收款成功",
-        "对方已收钱", "已收钱", "已存入零钱", "还款成功", "提现已发起",
+        "你已收款", "资金已存入零钱", "对方已收钱", "已收钱", "已存入零钱", "还款成功", "提现已发起",
         "退款成功", "已全额退款", "已退款", "退款到账", "代付成功"
     )
 
     // 专用收银台无时间戳即时完成页严格状态词（排除纯电商“拼单成功”等非收银台状态）
     private val STRICT_CASHIER_COMPLETION_KEYWORDS = listOf(
         "支付成功", "付款成功", "扣款成功", "转账成功", "收款成功",
-        "对方已收钱", "已收钱", "已存入零钱", "还款成功", "代付成功"
+        "你已收款", "资金已存入零钱", "对方已收钱", "已收钱", "已存入零钱", "还款成功", "代付成功"
     )
 
     private val COMPLETION_CONTROL_KEYWORDS = listOf(
-        "完成", "返回商家", "返回商户", "返回应用", "完成付款", "回首页", "查看订单", "继续购物"
+        "完成", "返回商家", "返回商户", "返回应用", "完成付款", "查看零钱", "回首页", "查看订单", "继续购物"
     )
 
     private val STRICT_CASHIER_CONTROL_REGEX = Regex(
-        """返回商家|返回商户|返回应用|完成付款|(?<!已|未)完成|(?<!已|自动|交易|订单)关闭"""
+        """返回商家|返回商户|返回应用|完成付款|查看零钱|(?<!已|未)完成|(?<!已|自动|交易|订单)关闭"""
     )
 
     private val CASHIER_DISCOUNT_LINE_MARKERS = listOf(
@@ -724,6 +725,41 @@ object CaptureWindowGuard {
     }
 
     /**
+     * 识别同时包含「我的订单 / 全部订单」与多状态切换 Tab（如「当前订单 + 历史订单」或「全部 + 自取/外卖」）的订单列表混排页面（`AC-5`）：
+     * 命中时一律强制拦截，绝不允许被列表局部卡片出现的「订单详情」按钮字样豁免。
+     */
+    fun hasMixedOrderListTabs(sanitizedText: String): Boolean {
+        val hasOrderListTitle = sanitizedText.contains("我的订单") || sanitizedText.contains("全部订单")
+        if (!hasOrderListTitle) return false
+        if ((sanitizedText.contains("当前订单") || sanitizedText.contains("今日订单")) &&
+            sanitizedText.contains("历史订单")
+        ) {
+            return true
+        }
+        val hasStandaloneAllTab = Regex("""(?:^|\||\s)全部(?:\s|\||$)""").containsMatchIn(sanitizedText) ||
+            sanitizedText.contains("全部订单")
+        val subTabCount = listOf(
+            "自取", "门店自取", "外卖", "外送", "堂食",
+            "进行中", "待付款", "已完成", "已取消", "退款/售后", "待评价"
+        ).count { sanitizedText.contains(it) }
+        if (hasStandaloneAllTab && (
+                sanitizedText.contains("自取") ||
+                    sanitizedText.contains("外卖") ||
+                    sanitizedText.contains("外送") ||
+                    subTabCount >= 2
+                )
+        ) {
+            return true
+        }
+        val hasFulfillmentPair = (sanitizedText.contains("自取") || sanitizedText.contains("堂食")) &&
+            (sanitizedText.contains("外卖") || sanitizedText.contains("外送"))
+        if (hasFulfillmentPair && subTabCount >= 2) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * 核心窗口多维门禁评估函数（纯函数，无副作用）
      */
     fun evaluateBillWindow(input: WindowInspectionInput): WindowEvaluationResult {
@@ -770,9 +806,11 @@ object CaptureWindowGuard {
             if (hasClosedCancelledOrRefundPendingState(sanitized)) {
                 return WindowEvaluationResult(false, WindowRejectReason.CLOSED_FAILED_OR_REFUND_PENDING, containerRole, sanitized)
             }
-            val isManualOrderListTabs = sanitized.contains("待付款") &&
-                sanitized.contains("待收货") &&
-                (sanitized.contains("待发货") || sanitized.contains("待评价") || sanitized.contains("待分享") || sanitized.contains("退款/售后"))
+            val isManualOrderListTabs = hasMixedOrderListTabs(sanitized) || (
+                sanitized.contains("待付款") &&
+                    sanitized.contains("待收货") &&
+                    (sanitized.contains("待发货") || sanitized.contains("待评价") || sanitized.contains("待分享") || sanitized.contains("退款/售后"))
+                )
             val isManualChatComposer = sanitized.contains("按住 说话") ||
                 sanitized.contains("切换到按住说话") ||
                 sanitized.contains("可按住 转文字") ||
@@ -832,9 +870,11 @@ object CaptureWindowGuard {
         }
 
         // 第 5 关：会话气泡、账单列表、余额资产页与商品详情导购页排除
-        val isEcommerceOrderListTabs = sanitized.contains("待付款") &&
-            sanitized.contains("待收货") &&
-            (sanitized.contains("待发货") || sanitized.contains("待评价") || sanitized.contains("待分享") || sanitized.contains("退款/售后"))
+        val isEcommerceOrderListTabs = hasMixedOrderListTabs(sanitized) || (
+            sanitized.contains("待付款") &&
+                sanitized.contains("待收货") &&
+                (sanitized.contains("待发货") || sanitized.contains("待评价") || sanitized.contains("待分享") || sanitized.contains("退款/售后"))
+            )
         if (isEcommerceOrderListTabs) {
             return WindowEvaluationResult(false, WindowRejectReason.CHAT_FEED_OR_BILL_LIST, containerRole, sanitized)
         }
@@ -1038,6 +1078,7 @@ object CaptureWindowGuard {
         if (IMAGE_VIEWER_TEXT_MARKERS.any { cleaned.contains(it) }) return false
         if (CASHIER_OR_UNPAID_BLACKLIST.any { cleaned.contains(it) }) return false
         if (hasClosedCancelledOrRefundPendingState(cleaned)) return false
+        if (hasMixedOrderListTabs(cleaned)) return false
         if (MULTI_BILL_OR_FEED_BLACKLIST.any { cleaned.contains(it) }) return false
 
         val actLower = verifiedActivity.lowercase(Locale.ROOT)

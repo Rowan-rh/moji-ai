@@ -125,9 +125,92 @@ class AiAccountingEngine(
             """^[+-−]?(?:支出|收入|付款|收款)?\s*(?:¥|￥)?\s*\d+(?:\.\d+)?\s*(?:元|角|分|积分|笔|件|折)$"""
         )
 
+        private val STATUS_WITH_AMOUNT_NOISE_REGEX = Regex(
+            """^(?:支付成功|付款成功|交易成功|扣款成功|收款成功|转账成功|退款成功|已支付|已付款|已扣款|已收款|已退款|待支付|实付款?|应付款?|合计|总计|支出金额|收入金额|付款金额|收款金额|退款金额|支出|收入|消费|付款|收款)\s*[:：]?\s*[+-−]?\s*(?:¥|￥|RMB|CNY|USD|EUR|HKD|JPY)?\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:元|人民币)?$""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val REWARD_POINTS_NOISE_REGEX = Regex(
             """^(?:立即领取|点击领取|去领取|可领|再领|赠送|奖励|返还)\s*\d*(?:\.\d+)?\s*(?:积分|金币|京豆|里程|元|红包).*$"""
         )
+
+        private val CROSS_DEVICE_RELAY_PREFIX_REGEX = Regex(
+            """(?:^|(?<=\|))\s*来自\s*(?:iPhone|iPad|Mac)\s*(?:[•·\-—:：]\s*|\s+(?=\|)|$)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val RECEIVED_REFUND_REGEX = Regex(
+            """收到[^\n|，。；;]{0,28}退款"""
+        )
+
+        private val PROMO_COUPON_ISSUED_REGEX = Regex(
+            """(?:奖品|礼券|优惠券|代金券|满减券|打车券|立减金|消费券|出行券|神券|体验金|福利|权益)[^\n]{0,28}(?:已发放|发放成功|已经?到账|待领取|快来领取|免费领取|0元领取|去领取)"""
+        )
+
+        private val PROMO_REDPACKET_LURE_REGEX = Regex(
+            """红包[^\n]{0,18}(?:已经?到账|到账啦|待领取|已发放)[^\n]{0,20}(?:快来|快去|打开|看看|使用|下单|领取)"""
+        )
+
+        private val PROMO_FIRST_TAP_REWARD_REGEX = Regex(
+            """首笔[^\n，。]{0,14}奖\s*\d+(?:\.\d+)?\s*元"""
+        )
+
+        internal fun isPromoOrNotificationSentenceNoise(candidate: String): Boolean {
+            val clean = candidate.trim()
+            if (clean.isEmpty()) return true
+            if (STATUS_WITH_AMOUNT_NOISE_REGEX.matches(clean)) return true
+            if (clean.equals("来自", ignoreCase = true) ||
+                clean.startsWith("来自 iPhone", ignoreCase = true) ||
+                clean.startsWith("来自iPhone", ignoreCase = true) ||
+                clean.startsWith("来自 iPad", ignoreCase = true) ||
+                clean.startsWith("来自iPad", ignoreCase = true)
+            ) {
+                return true
+            }
+            if (clean.startsWith("信用卡通知") ||
+                clean.startsWith("动账通知") ||
+                clean.startsWith("交易提醒") ||
+                clean.startsWith("退款提醒")
+            ) {
+                return true
+            }
+            if (Regex("""^(?:你|您)(?:有一笔|收到一笔|已收款|已成功|尾号|的?账户|的?信用卡|的?储蓄卡).*""").matches(clean)) {
+                return true
+            }
+            if (clean.contains("有一笔") && (
+                    clean.contains("支出") ||
+                        clean.contains("收入") ||
+                        clean.contains("退款") ||
+                        clean.contains("入账") ||
+                        clean.contains("交易")
+                    )
+            ) {
+                return true
+            }
+            if (RECEIVED_REFUND_REGEX.containsMatchIn(clean)) return true
+            if (clean.contains("你已收款") ||
+                clean.contains("资金已存入零钱") ||
+                clean.contains("已存入你的零钱")
+            ) {
+                return true
+            }
+            if (clean.contains("待领取") ||
+                clean.contains("点击领取") ||
+                clean.contains("立即领取") ||
+                clean.contains("去领取") ||
+                clean.contains("免费领") ||
+                clean.contains("0元领") ||
+                clean.contains("快来打开") ||
+                clean.contains("支付宝积分") ||
+                clean.contains("给商家送福利")
+            ) {
+                return true
+            }
+            if (Regex("""(?:你有|您有|送你|恭喜获得|获赠)[^\n|]{0,24}(?:券|红包|立减金|积分|福利)""").containsMatchIn(clean)) {
+                return true
+            }
+            return false
+        }
 
         fun isMedicalInsuranceWallet(wallet: WalletEntity): Boolean =
             DedicatedFundManager.isMedicalInsuranceWallet(wallet)
@@ -264,7 +347,10 @@ class AiAccountingEngine(
             "基本医疗统筹", "大病统筹", "公务员补助", "医疗救助", "个账支付", "个人账户支付", "历年账户", "当年账户", "家庭共济", "医疗保险支付",
             "返回", "完成", "关闭", "返回商家", "返回商户", "返回应用", "完成付款", "付款完成",
             "点击给商家对账", "给商家对账", "出示给商家",
-            "更多", "回首页", "主页", "联系", "留言", "个人", "商户", "消费", "支出", "收入",
+            "更多", "回首页", "主页", "会员", "服务", "客服", "公众号", "服务号", "小程序",
+            "联系", "留言", "个人", "商户", "消费", "支出", "收入", "来自", "来自iPhone", "来自 iPhone", "亲~", "亲",
+            "短信", "信息", "新消息", "系统短信", "手机短信",
+            "信用卡通知", "你已收款", "资金已存入零钱", "你已收款，资金已存入零钱",
             "二维码收款", "扫二维码付款", "浮窗", "退出星标", "搜索", "设置", "复制",
             "消息盒子", "最近消息", "全部账单", "服务详情", "账单管理", "账单分类",
             "商品总价", "商品总额", "商品金额", "订单总价", "订单金额", "原价", "总价",
@@ -321,7 +407,7 @@ class AiAccountingEngine(
         private val WECHAT_GENUINE_PAYMENT_SIGNALS = listOf(
             "微信支付", "微信收款", "服务通知", "已支付", "付款金额", "收款到账",
             "二维码收款", "扫二维码付款", "[转账]", "向你转账", "请你确认收款",
-            "已收钱", "对方已收钱", "已存入零钱", "零钱提现", "提现",
+            "你已收款", "资金已存入零钱", "已收钱", "对方已收钱", "已存入零钱", "零钱提现", "提现",
             "退款", "退货", "已退单", "已退款", "退款到账", "退款通知", "冲正", "消费撤销",
             "交易单号", "转账单号", "商户单号", "当前状态", "交易详情", "账单详情",
             "支付成功", "付款成功", "扣款成功", "转账成功", "收款成功"
@@ -346,6 +432,12 @@ class AiAccountingEngine(
         ): Boolean {
             val text = rawText.trim()
             if (text.isEmpty()) return true
+
+            // 0. 未结算信用卡「预授权」及「预授权撤销」默认静默拦截（排除「预授权完成」真实结算扣款，OP-1）
+            val textWithoutSettledPreAuth = text.replace("预授权完成", " ")
+            if (textWithoutSettledPreAuth.contains("预授权")) {
+                return true
+            }
 
             // 1. 运营商/信用卡月度汇总账单通知（如 10086「【话费账单】...您10月01日-10月31日共消费11.00元。主要消费项目包括：...」）
             if (text.contains("【话费账单】") ||
@@ -374,6 +466,39 @@ class AiAccountingEngine(
                     )
             ) {
                 return true
+            }
+
+            // 2b. 发券/奖品/红包到账诱导/活动福利通知硬拦截（AC-4：仅在无真实已完成扣款/退款/收款强信号时拦截，避免误杀附带积分横幅的真实账单）
+            val hasGenuineCompletedTxSignal = hasExplicitOrderOrTxNo ||
+                Regex("""(?:你|您)有一笔\s*[0-9]+(?:\.[0-9]{1,2})?\s*元的?(?:支出|收入|退款|入账)""").containsMatchIn(text) ||
+                RECEIVED_REFUND_REGEX.containsMatchIn(text) ||
+                text.contains("发生退款") ||
+                text.contains("支付成功") ||
+                text.contains("付款成功") ||
+                text.contains("交易成功") ||
+                text.contains("扣款成功") ||
+                text.contains("转账成功") ||
+                text.contains("收款成功") ||
+                text.contains("你已收款") ||
+                text.contains("资金已存入零钱") ||
+                text.contains("退款成功") ||
+                text.contains("已全额退款") ||
+                text.contains("消费撤销") ||
+                text.contains("交易冲正") ||
+                text.contains("预授权完成") ||
+                Regex("""(?:尾号|账户)\s*\d{4}.*?(?:消费|支出|扣款|退货|退款|冲正|入账|转出|自动还款)""").containsMatchIn(text)
+            if (!hasGenuineCompletedTxSignal) {
+                if (PROMO_COUPON_ISSUED_REGEX.containsMatchIn(text) ||
+                    PROMO_REDPACKET_LURE_REGEX.containsMatchIn(text) ||
+                    PROMO_FIRST_TAP_REWARD_REGEX.containsMatchIn(text) ||
+                    text.contains("给商家送福利") ||
+                    text.contains("0元领取") ||
+                    text.contains("先去0元") ||
+                    (text.contains("打车券") && text.contains("已发放")) ||
+                    (text.contains("红包") && (text.contains("快来打开") || text.contains("快去使用") || text.contains("快来领取")))
+                ) {
+                    return true
+                }
             }
 
             // 3. 微信通知栏普通好友/群聊消息（非「微信支付 / 微信收款助手 / 服务通知」且无任何标准动账锚点）
@@ -450,10 +575,11 @@ class AiAccountingEngine(
         private val FULL_DATE_TIME_REGEX = Regex("""(20\d{2}[-年/]\d{1,2}[-月/]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?)""")
         private val RELATIVE_DAY_TIME_REGEX = Regex("""(今天|昨天|前天)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
         private val MONTH_DAY_TIME_REGEX = Regex("""(?<!\d)(?:(\d{1,2})月(\d{1,2})日\s*|(\d{1,2})-(\d{1,2})\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?""")
+        private val DAY_ONLY_BANK_TIME_REGEX = Regex("""(?<!月|\d)(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
 
         /**
          * 从账单文本提取「实际购物/交易发生时间（毫秒）」：
-         * 支持 `2026-11-06 21:18:53`、`2026年11月5日 18:24:25`、`26年11月08日20:12`、`2026年11月01日 15时56分23秒`、`昨天 21:18`、`11-05 20:23` 等格式。
+         * 支持 `2026-11-06 21:18:53`、`2026年11月5日 18:24:25`、`26年11月08日20:12`、`2026年11月01日 15时56分23秒`、`昨天 21:18`、`11-05 20:23`、`18日12时28分`、`02日18:05` 等格式。
          * 注意：
          * 1. 自动剔除「物流轨迹：... 时间：...」中的快递签收时间，防止把快递签收时间误当成下单时间；
          * 2. 严禁使用当前截图时间或订单号前缀伪造时间，无明确时间时返回 `null`。
@@ -464,13 +590,14 @@ class AiAccountingEngine(
             @Suppress("UNUSED_PARAMETER") orderKey: String = ""
         ): Long? {
             val textWithoutLogistics = text.replace(LOGISTICS_TRACE_REGEX, " ")
-            val normalized = textWithoutLogistics
+            val timeUnitNormalized = textWithoutLogistics
                 .replace(CN_TIME_UNIT_REGEX) { m ->
                     val hh = m.groupValues[1]
                     val mm = m.groupValues[2]
                     val ss = m.groupValues[3].ifEmpty { "00" }
                     "$hh:$mm:$ss"
                 }
+            val normalized = timeUnitNormalized
                 .replace(":|", "00|")
                 .replace(TRAILING_COLON_REGEX, ":00")
                 .replace(SHORT_YEAR_CN_DATE_TIME_REGEX, "20$1年$2 $3")
@@ -485,7 +612,7 @@ class AiAccountingEngine(
                 }
             }
 
-            RELATIVE_DAY_TIME_REGEX.find(textWithoutLogistics)?.let { m ->
+            RELATIVE_DAY_TIME_REGEX.find(timeUnitNormalized)?.let { m ->
                 val dayWord = m.groupValues[1]
                 val hour = m.groupValues[2].toIntOrNull() ?: return@let
                 val minute = m.groupValues[3].toIntOrNull() ?: return@let
@@ -504,7 +631,7 @@ class AiAccountingEngine(
                 return cal.timeInMillis
             }
 
-            MONTH_DAY_TIME_REGEX.find(textWithoutLogistics)?.let { m ->
+            MONTH_DAY_TIME_REGEX.find(timeUnitNormalized)?.let { m ->
                 val monthStr = m.groupValues[1].ifBlank { m.groupValues[3] }
                 val dayStr = m.groupValues[2].ifBlank { m.groupValues[4] }
                 val month = (monthStr.toIntOrNull() ?: return@let) - 1
@@ -533,6 +660,43 @@ class AiAccountingEngine(
                         millis
                     }.getOrNull()
                     if (parsedMillis != null) return parsedMillis
+                }
+            }
+
+            DAY_ONLY_BANK_TIME_REGEX.find(timeUnitNormalized)?.let { m ->
+                val day = m.groupValues[1].toIntOrNull() ?: return@let
+                val hour = m.groupValues[2].toIntOrNull() ?: return@let
+                val minute = m.groupValues[3].toIntOrNull() ?: return@let
+                val second = m.groupValues[4].toIntOrNull() ?: 0
+                if (day in 1..31 && hour in 0..23 && minute in 0..59 && second in 0..59) {
+                    val sameMonthMillis = runCatching {
+                        Calendar.getInstance().apply {
+                            timeInMillis = referenceMillis
+                            isLenient = false
+                            set(Calendar.DAY_OF_MONTH, day)
+                            set(Calendar.HOUR_OF_DAY, hour)
+                            set(Calendar.MINUTE, minute)
+                            set(Calendar.SECOND, second)
+                            set(Calendar.MILLISECOND, 0)
+                        }.timeInMillis
+                    }.getOrNull()
+                    if (sameMonthMillis != null && sameMonthMillis <= referenceMillis + 12 * 3_600_000L) {
+                        return sameMonthMillis
+                    }
+                    val prevMonthMillis = runCatching {
+                        Calendar.getInstance().apply {
+                            timeInMillis = referenceMillis
+                            set(Calendar.DAY_OF_MONTH, 1)
+                            add(Calendar.MONTH, -1)
+                            isLenient = false
+                            set(Calendar.DAY_OF_MONTH, day)
+                            set(Calendar.HOUR_OF_DAY, hour)
+                            set(Calendar.MINUTE, minute)
+                            set(Calendar.SECOND, second)
+                            set(Calendar.MILLISECOND, 0)
+                        }.timeInMillis
+                    }.getOrNull()
+                    if (prevMonthMillis != null) return prevMonthMillis
                 }
             }
 
@@ -1239,6 +1403,7 @@ $recentDesc
         // 1. 先截断拼多多/京东/淘宝底部推荐商品瀑布流，修复端侧 OCR 常见形近字，再合并拆分金额（如 "¥ | 29 | .90"、"¥29 | .90"、"¥ | 29. | 90" -> "¥29.90"）
         val strippedText = stripEcommerceRecommendationFooter(rawText)
             .replace(Regex("""\[AI_[A-Z0-9_]+\s*\|[^\]]+\]:\s*"""), "")
+            .replace(CROSS_DEVICE_RELAY_PREFIX_REGEX, " ")
             .replace("订单蝙号", "订单编号")
             .replace("订单编亏", "订单编号")
             .replace("支付万式", "支付方式")
@@ -1294,7 +1459,12 @@ $recentDesc
 
         val statusValue = findValueAfterLabel("当前状态", "交易状态", "订单状态").orEmpty()
         val explicitGoodsValue = findValueAfterLabel("商品", "商品说明", "转账说明", "转账备注", "收款方备注", "理由", "留言", "备注")
-            ?.takeIf { it != "添加" && it != "请选择" && !it.startsWith("使用记账本") }
+            ?.takeIf {
+                it != "添加" &&
+                    it != "请选择" &&
+                    !it.startsWith("使用记账本") &&
+                    !isPromoOrNotificationSentenceNoise(it)
+            }
             .orEmpty()
         val merchantFieldVal = findValueAfterLabel("商户名称", "商户全称", "收款方", "收款方全称", "对方账户", "服务详情", "店铺名称").orEmpty()
         val combinedPayMethod = run {
@@ -1573,8 +1743,9 @@ $recentDesc
             ))
         val refundTriggerKeywords = listOf(
             "退款成功", "已全额退款", "已退款", "已退单", "退款入账", "退款到账",
-            "退款通知", "退单通知", "消费撤销", "交易冲正", "冲正", "退回"
+            "退款通知", "退单通知", "退款提醒", "发生退款", "消费撤销", "交易冲正", "冲正", "退回"
         )
+        val matchedReceivedRefundPhrase = RECEIVED_REFUND_REGEX.find(textWithoutActionButtons)?.value?.trim().orEmpty()
         val matchedRefundKws = if (traceCollector != null) {
             buildList {
                 for (kw in listOf("退款", "退货", "已退单", "冲正", "撤销")) {
@@ -1582,6 +1753,9 @@ $recentDesc
                 }
                 for (kw in refundTriggerKeywords) {
                     if (textWithoutActionButtons.contains(kw)) add(kw)
+                }
+                if (matchedReceivedRefundPhrase.isNotEmpty()) {
+                    add(matchedReceivedRefundPhrase)
                 }
                 if (!hasForwardActiveOrderStatus && textWithoutActionButtons.contains("退货")) {
                     add("退货(无正向待履约状态)")
@@ -1611,6 +1785,9 @@ $recentDesc
             textWithoutActionButtons.contains("退款到账") ||
             textWithoutActionButtons.contains("退款通知") ||
             textWithoutActionButtons.contains("退单通知") ||
+            textWithoutActionButtons.contains("退款提醒") ||
+            textWithoutActionButtons.contains("发生退款") ||
+            matchedReceivedRefundPhrase.isNotEmpty() ||
             textWithoutActionButtons.contains("消费撤销") ||
             textWithoutActionButtons.contains("交易冲正") ||
             textWithoutActionButtons.contains("冲正") ||
@@ -1655,7 +1832,14 @@ $recentDesc
                 extractedMerchant
             )
             val resolvedRefundCategory = matchedExpense?.category ?: fallbackClassify.category
-            val resolvedRefundMerchant = if (extractedMerchant != "日常商户") extractedMerchant else (matchedExpense?.merchant?.takeIf { it.isNotBlank() } ?: "商户退款")
+            val isGenericChannelFallbackMerchant = extractedMerchant in setOf(
+                "日常商户", "支付宝", "微信支付", "微信", "云闪付"
+            )
+            val resolvedRefundMerchant = if (!isGenericChannelFallbackMerchant) {
+                extractedMerchant
+            } else {
+                matchedExpense?.merchant?.takeIf { it.isNotBlank() } ?: "商户退款"
+            }
             if (traceCollector != null) {
                 val refundWalletObj = wallets.firstOrNull { it.id == resolvedRefundWalletId }
                 val refundWalletBasis = when {
@@ -1723,9 +1907,13 @@ $recentDesc
             strippedText.contains("跨行转入") ||
             strippedText.contains("本行转入") ||
             strippedText.contains("收入金额")
+        val isWechatRemittanceReceipt = strippedText.contains("你已收款") ||
+            strippedText.contains("资金已存入零钱") ||
+            strippedText.contains("已存入你的零钱")
         val isExplicitIncome = !hasExpenseIndicator && (
             priceBreakdown.sign == '+' ||
                 isBankTransferIncome ||
+                isWechatRemittanceReceipt ||
                 statusValue.contains("已存入零钱") ||
                 statusValue.contains("已收钱") ||
                 statusValue.contains("收款成功") ||
@@ -1736,12 +1924,35 @@ $recentDesc
             )
 
         if (isExplicitIncome) {
-            val targetWallet = matchWalletForPayment(payMethodVal, strippedText, sourceAppPackage, wallets, preferCredit = false)
+            val effectiveIncomePayMethod = if (
+                payMethodVal.isBlank() &&
+                (isWechatRemittanceReceipt || statusValue.contains("已存入零钱")) &&
+                (sourceAppPackage == "com.tencent.mm" || rawText.contains("com.tencent.mm") || strippedText.contains("零钱") || isWechatRemittanceReceipt)
+            ) {
+                "零钱"
+            } else {
+                payMethodVal
+            }
+            val targetWallet = matchWalletForPayment(effectiveIncomePayMethod, strippedText, sourceAppPackage, wallets, preferCredit = false)
             val incomeCategory = when {
                 goodsValue.contains("工资") || goodsValue.contains("薪") || strippedText.contains("代发工资") || strippedText.contains("工资入账") -> "工资"
                 strippedText.contains("收到红包") || strippedText.contains("红包") -> "红包"
                 isBankTransferIncome -> "其他"
                 else -> "红包"
+            }
+            val isGenericIncomeFallbackMerchant = extractedMerchant in setOf(
+                "日常商户", "支付宝", "微信支付", "微信", "云闪付"
+            )
+            val incomeNote = if (effectiveIncomePayMethod != payMethodVal) {
+                buildCleanNote(
+                    goodsValue = goodsValue.takeUnless { explicitGoodsValue.isBlank() && extractedMerchant.startsWith(it) }.orEmpty(),
+                    payMethodVal = effectiveIncomePayMethod,
+                    statusValue = statusValue,
+                    priceBreakdown = priceBreakdown,
+                    strippedText = strippedText
+                )
+            } else {
+                cleanNote
             }
             return AiParsedTransactionResult(
                 isValidTransaction = true,
@@ -1751,14 +1962,14 @@ $recentDesc
                 itemQuantity = itemQuantity,
                 quantityDesc = quantityDesc,
                 category = incomeCategory,
-                merchant = if (extractedMerchant != "日常商户") extractedMerchant else "收款入账",
-                note = cleanNote.ifBlank { "自动识别收款入账" },
+                merchant = if (!isGenericIncomeFallbackMerchant) extractedMerchant else "收款入账",
+                note = incomeNote.ifBlank { "自动识别收款入账" },
                 targetWalletId = targetWallet?.id,
                 occurredAtMillis = occurredAtMillis,
                 orderKey = orderKey,
                 transactionNo = extractedTxNo,
                 merchantOrderNo = extractedMerchantOrderNo,
-                paymentMethodRaw = payMethodVal,
+                paymentMethodRaw = effectiveIncomePayMethod,
                 confidence = 0.90f
             )
         }
@@ -2054,7 +2265,10 @@ $recentDesc
                 strippedText.contains("退款成功") ||
                     strippedText.contains("已退款") ||
                     strippedText.contains("退款到账") ||
-                    strippedText.contains("退款入账")
+                    strippedText.contains("退款入账") ||
+                    strippedText.contains("发生退款") ||
+                    strippedText.contains("退款提醒") ||
+                    RECEIVED_REFUND_REGEX.containsMatchIn(strippedText)
                 )
         ) {
             explicitActualPaidCents = (refundExplicitNum * 100.0).roundToLong()
@@ -2397,7 +2611,7 @@ $recentDesc
         strippedText: String,
         tokens: List<String>
     ): ExtractedAmountInfo? {
-        val tokenAmountRegex = Regex("""^(?:(支出金额|收入金额|支出|付款|消费|收入|收款)\s*)?([-+−])?\s*(?:¥|￥|RMB|CNY|USD|HKD|EUR|JPY|\$)?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)\s*(?:元)?$""")
+        val tokenAmountRegex = Regex("""^(?:(支付成功|付款成功|扣款成功|收款成功|已支付|已付款|已收款|支出金额|收入金额|支出|付款|消费|收入|收款)\s*[:：]?\s*)?([-+−])?\s*(?:¥|￥|RMB|CNY|USD|HKD|EUR|JPY|\$)?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)\s*(?:元)?$""")
         val signOrCurrencyTokens = setOf("-", "+", "−", "¥", "￥", "支出", "收入", "付款", "收款", "支出金额", "收入金额")
         val waterfallNextLabels = setOf("新人价", "券后价", "秒杀价", "限时价", "尝鲜价", "折后价")
         val nonPrimaryAmountPrevLabels = setOf(
@@ -2405,6 +2619,9 @@ $recentDesc
         ) + MEDICAL_INSURANCE_SIGNALS
         for (i in tokens.indices) {
             val rawTk = tokens[i].replace(",", "").trim()
+            if (isPromoOrNotificationSentenceNoise(rawTk) && !STATUS_WITH_AMOUNT_NOISE_REGEX.matches(rawTk)) {
+                continue
+            }
             val prevTk = tokens.getOrNull(i - 1)?.trim()?.trimEnd(':', '：').orEmpty()
             val nextTk = tokens.getOrNull(i + 1)?.trim().orEmpty()
             val tk = if (prevTk in signOrCurrencyTokens && rawTk.firstOrNull()?.isDigit() == true) {
@@ -2415,6 +2632,7 @@ $recentDesc
             val hasExplicitMarker = tk.contains(".") || tk.contains("¥") || tk.contains("￥") ||
                 tk.contains("元") || tk.startsWith("支出") || tk.startsWith("收入") ||
                 tk.startsWith("付款") || tk.startsWith("收款") ||
+                tk.startsWith("支付成功") || tk.startsWith("已支付") || tk.startsWith("已付款") || tk.startsWith("已收款") ||
                 tk.startsWith("-") || tk.startsWith("+") || tk.startsWith("−")
             if (!hasExplicitMarker) continue
 
@@ -2430,8 +2648,8 @@ $recentDesc
             val prefixWord = m.groupValues[1]
             val explicitSign = m.groupValues[2].firstOrNull()?.let { if (it == '−') '-' else it }
             val inferredSign = explicitSign ?: when (prefixWord) {
-                "支出", "支出金额", "付款", "消费" -> '-'
-                "收入", "收入金额", "收款" -> '+'
+                "支出", "支出金额", "付款", "消费", "支付成功", "付款成功", "扣款成功", "已支付", "已付款" -> '-'
+                "收入", "收入金额", "收款", "收款成功", "已收款" -> '+'
                 else -> null
             }
             val num = m.groupValues[3].toDoubleOrNull() ?: continue
@@ -2444,7 +2662,7 @@ $recentDesc
             }
         }
 
-        // 先剥离银行短信尾部的「余额1257.79元」以及订单原价/医保抵扣子句，防止把卡内余额或非实付明细误识别为主金额
+        // 先剥离银行短信尾部的「余额1257.79元」、领券横幅噪音及订单原价/医保抵扣子句，防止把卡内余额或领券金额误识别为主金额
         val medicalClauseAlt = MEDICAL_INSURANCE_SIGNALS.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
         val textWithoutBalanceClause = strippedText
             .replace(
@@ -2452,11 +2670,15 @@ $recentDesc
                 " "
             )
             .replace(
+                Regex("""(?:你有|您有)[^\n|，。]{0,20}(?:满减券|优惠券|代金券|立减金|红包)待领取"""),
+                " "
+            )
+            .replace(
                 Regex("""(?:订单金额|订单总价|商品总价|商品总额|商品金额|原价|$medicalClauseAlt)\s*(?:[:：,，\s]|\|)*\s*(?:[-−+]\s*)?(?:¥|￥|RMB|CNY)?\s*(?:[-−+]\s*)?[0-9,]+(?:\.[0-9]{1,2})?\s*元?"""),
                 " "
             )
         val inlineAmountRegex = Regex(
-            """(?<!本月)(?:¥|￥|RMB|CNY|USD|HKD|EUR|JPY|HK\$|\$|€|支出金额[:：]?|收入金额[:：]?|付款金额[:：]?|收款金额[:：]?|退款金额[:：]?|退回金额[:：]?|退货金额[:：]?|金额[:：]?|付款[:：]?|已支付|支出|消费撤销|交易冲正|冲正|消费|转出|银联入账|网联入账|退款到账|已退款|已退单|退货|退款|退回|入账|到账|自动还款|还款|收入|收款)\s*(?:人民币|RMB|CNY|¥|￥)?\s*([-+−])?\s*([0-9]+(?:\.[0-9]{1,2})?)|([-+−])?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|美元|港币|欧元|日元)|(?:^|\||\s)([-+−])\s*([0-9]{1,7}\.[0-9]{1,2})(?=\s|\||$)"""
+            """(?<!本月)(?:¥|￥|RMB|CNY|USD|HKD|EUR|JPY|HK\$|\$|€|支出金额[:：]?|收入金额[:：]?|付款金额[:：]?|收款金额[:：]?|退款金额[:：]?|退回金额[:：]?|退货金额[:：]?|金额[:：]?|付款[:：]?|已支付|支出|消费撤销|交易冲正|冲正|消费|转出|银联入账|网联入账|发生退款|退款到账|已退款|已退单|退货|退款|退回|入账|到账|自动还款|还款|收入|收款)\s*(?:人民币|RMB|CNY|¥|￥)?\s*([-+−])?\s*([0-9]+(?:\.[0-9]{1,2})?)|([-+−])?\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|美元|港币|欧元|日元)|(?:^|\||\s)([-+−])\s*([0-9]{1,7}\.[0-9]{1,2})(?=\s|\||$)"""
         )
         for (m in inlineAmountRegex.findAll(textWithoutBalanceClause)) {
             val matchedText = m.value
@@ -2476,7 +2698,10 @@ $recentDesc
             val numStr = m.groupValues[2].ifEmpty { m.groupValues[4] }.ifEmpty { m.groupValues[6] }
             val num = numStr.toDoubleOrNull() ?: continue
             if (num > 0.0) {
-                return ExtractedAmountInfo(amount = num, sign = inferredSign, tokenIndex = -1)
+                val matchedTokenIdx = tokens.indexOfFirst { tk ->
+                    tk.contains(numStr) && !tk.contains("余额") && !tk.contains("待领取")
+                }
+                return ExtractedAmountInfo(amount = num, sign = inferredSign, tokenIndex = matchedTokenIdx)
             }
         }
 
@@ -2507,6 +2732,7 @@ $recentDesc
         fun isNoiseOrAddressToken(s: String): Boolean {
             if (s.length < 2 || s in KNOWN_FIELD_LABELS || s in GENERIC_MERCHANT_BLACKLIST || s in statusNoiseWords) return true
             if (AMOUNT_OR_POINTS_MERCHANT_NOISE_REGEX.matches(s) || REWARD_POINTS_NOISE_REGEX.matches(s)) return true
+            if (isPromoOrNotificationSentenceNoise(s)) return true
             if (s.startsWith("立即领取") || s.startsWith("点击领取") || s.startsWith("去领取")) return true
             if (s.contains(".png") || s.contains(".jpg") || s.contains(".webp") || s.contains("%3E") || hexOrAssetRegex.matches(s)) return true
             if (s.startsWith("物流轨迹") || s.startsWith("收货人") || s.startsWith("订单编号") || s.startsWith("交易单号") ||
@@ -2525,7 +2751,7 @@ $recentDesc
                 s.contains("付款方式") || s.contains("支付方式") || s.contains("扣款方式") ||
                 s.contains("给商家对账") || s.contains("出示给商家") || s.contains("返回商家") || s.contains("返回商户") ||
                 s.contains("已制作完成") || s.contains("放入取餐柜") ||
-                s.contains("立减") || s.contains("优惠券") || s.contains("红包抵扣") || s.endsWith("银行")
+                s.contains("立减") || s.contains("优惠券") || s.contains("满减券") || s.contains("抵扣券") || s.contains("消费券") || s.contains("红包抵扣") || s.endsWith("银行")
             ) return true
             if (s.contains("****") || (s.contains("路") && (s.contains("院") || s.contains("号") || s.contains("门") || s.contains("小区"))) ||
                 (s.contains("省") && s.contains("市") && s.contains("区"))
@@ -2598,6 +2824,9 @@ $recentDesc
         "me.ele" -> "饿了么"
         "com.achievo.vipshop" -> "唯品会"
         "com.xingin.xhs" -> "小红书"
+        "com.eg.android.AlipayGphone" -> "支付宝"
+        "com.tencent.mm" -> "微信支付"
+        "com.unionpay" -> "云闪付"
         else -> "日常商户"
     }
 
@@ -2651,8 +2880,8 @@ $recentDesc
             }
         }
 
-        // 2. 识别银行扣款/退货/冲正/入账短信及掌上生活等银行 App 通知中的动账摘要与商户（兼容「您尾号3354的信用卡...」）
-        Regex("""(?:尾号|账户)\s*\d{4}\s*(?:的)?(?:个人消费卡|账户|信用卡|储蓄卡|借记卡|一卡通|卡)?(?:\s*(?:于|在)?(?:(?:\d{2,4}年)?\d{1,2}月\d{1,2}日)?(?:\s*\d{1,2}[:时]\d{2}(?:[:分]\d{2}秒?)?)?)?\s*(?:在|于|向)?([^\s|,，。；;\n]{2,36})""").find(strippedText)?.let { m ->
+        // 2. 识别银行扣款/退货/冲正/入账短信及掌上生活等银行 App 通知中的动账摘要与商户（兼容「您尾号3354的招行信用卡...」及无月份「18日12时28分」）
+        Regex("""(?:尾号|账户)\s*\d{4}\s*(?:的)?(?:[A-Za-z一-龥]{0,6}(?:银行|招行|工行|建行|农行|中行|交行|邮储|兴业|中信|浦发|广发|光大|民生|平安))?(?:个人消费卡|账户|信用卡|储蓄卡|借记卡|一卡通|卡)?(?:\s*(?:于|在)?(?:(?:\d{2,4}年)?\d{1,2}月\d{1,2}日|\d{1,2}日)?(?:\s*\d{1,2}[:时]\d{2}(?:[:分]\d{2}秒?)?)?)?\s*(?:在|于|向)?([^\s|,，。；;\n]{2,36})""").find(strippedText)?.let { m ->
             val rawAction = m.groupValues[1].trim()
                 .replace(Regex("""(?:发生)?(?:消费撤销|交易冲正|冲正|退货|已退款|已退单|退款|退回|消费|支出|扣款|入账|收入)(?:金额|交易)?(?:人民币|RMB|CNY|[0-9¥￥:：-]).*$"""), "")
             val cleanedAction = rawAction
@@ -2768,6 +2997,7 @@ $recentDesc
         if (clean in KNOWN_FIELD_LABELS || clean in GENERIC_MERCHANT_BLACKLIST) return false
         if (clean.all { it.isDigit() || it == '.' || it == '-' || it == ':' }) return false
         if (AMOUNT_OR_POINTS_MERCHANT_NOISE_REGEX.matches(clean) || REWARD_POINTS_NOISE_REGEX.matches(clean)) return false
+        if (isPromoOrNotificationSentenceNoise(clean)) return false
         if (clean.startsWith("立即领取") || clean.startsWith("点击领取") || clean.startsWith("去领取")) return false
         if (clean.startsWith("202") && clean.contains(":")) return false
         if (Regex("""^(?:\d{2,4}年)?\d{1,2}月\d{1,2}日""").containsMatchIn(clean)) return false
@@ -2779,7 +3009,7 @@ $recentDesc
         if (clean.contains("付款方式") || clean.contains("支付方式") || clean.contains("扣款方式") ||
             clean.contains("给商家对账") || clean.contains("出示给商家") ||
             clean.contains("返回商家") || clean.contains("返回商户") || clean.contains("返回应用") ||
-            clean.contains("立减") || clean.contains("优惠券") || clean.contains("红包抵扣")
+            clean.contains("立减") || clean.contains("优惠券") || clean.contains("满减券") || clean.contains("抵扣券") || clean.contains("消费券") || clean.contains("红包抵扣")
         ) return false
         if (clean.contains("商品总价") || clean.contains("订单金额") || clean.contains("实付款") || clean.contains("实付") || clean.contains("已优惠")) return false
         if (Regex("""(?:[×xX＊*]\s*\d+|\d+\s*(?:杯|份|件|个|盒|袋|瓶|罐|串|碗|桶))$""").containsMatchIn(clean)) return false
@@ -2853,20 +3083,20 @@ $recentDesc
         val combined = "$sourceAppPackage | $rawText | $strippedText".lowercase(Locale.ROOT)
         return when {
             combined.contains("cmb.pb") || combined.contains("com.cmblife") ||
-                combined.contains("cmbchina") || combined.contains("招商银行") || combined.contains("掌上生活") -> "招商银行"
-            combined.contains("icbc") || combined.contains("工商银行") -> "工商银行"
-            combined.contains("com.chinamworld") || combined.contains("ccb") || combined.contains("建设银行") -> "建设银行"
-            combined.contains("abchina") || combined.contains("农业银行") -> "农业银行"
-            combined.contains("boc") || combined.contains("中国银行") -> "中国银行"
-            combined.contains("bankcomm") || combined.contains("交通银行") -> "交通银行"
-            combined.contains("psbc") || combined.contains("邮储银行") || combined.contains("邮政储蓄银行") -> "邮储银行"
-            combined.contains("pingan") || combined.contains("平安银行") -> "平安银行"
-            combined.contains("spdb") || combined.contains("浦发银行") -> "浦发银行"
-            combined.contains("citic") || combined.contains("中信银行") -> "中信银行"
-            combined.contains("cib") || combined.contains("兴业银行") -> "兴业银行"
-            combined.contains("cmbc") || combined.contains("民生银行") -> "民生银行"
-            combined.contains("cebbank") || combined.contains("光大银行") -> "光大银行"
-            combined.contains("cgb") || combined.contains("广发银行") -> "广发银行"
+                combined.contains("cmbchina") || combined.contains("招商银行") || combined.contains("招行") || combined.contains("掌上生活") -> "招商银行"
+            combined.contains("icbc") || combined.contains("工商银行") || combined.contains("工行") -> "工商银行"
+            combined.contains("com.chinamworld.bocmbci") || combined.contains("中国银行") || combined.contains("中行") -> "中国银行"
+            combined.contains("com.chinamworld") || combined.contains("ccb") || combined.contains("建设银行") || combined.contains("建行") -> "建设银行"
+            combined.contains("abchina") || combined.contains("农业银行") || combined.contains("农行") -> "农业银行"
+            combined.contains("bankcomm") || combined.contains("交通银行") || combined.contains("交行") -> "交通银行"
+            combined.contains("psbc") || combined.contains("邮储银行") || combined.contains("邮政储蓄银行") || combined.contains("邮储") -> "邮储银行"
+            combined.contains("pingan") || combined.contains("平安银行") || combined.contains("平安信用卡") -> "平安银行"
+            combined.contains("spdb") || combined.contains("浦发银行") || combined.contains("浦发") -> "浦发银行"
+            combined.contains("citic") || combined.contains("中信银行") || combined.contains("中信信用卡") || combined.contains("动卡空间") -> "中信银行"
+            combined.contains("cib") || combined.contains("兴业银行") || combined.contains("兴业信用卡") -> "兴业银行"
+            combined.contains("cmbc") || combined.contains("民生银行") || combined.contains("民生信用卡") -> "民生银行"
+            combined.contains("cebbank") || combined.contains("光大银行") || combined.contains("光大信用卡") -> "光大银行"
+            combined.contains("cgb") || combined.contains("广发银行") || combined.contains("广发信用卡") -> "广发银行"
             else -> ""
         }
     }

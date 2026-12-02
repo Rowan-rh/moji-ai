@@ -65,6 +65,7 @@ object CaptureAppWhitelistManager {
     const val KEY_WHITELIST_JSON = "capture_app_whitelist_v1"
     const val KEY_BLOCKED_WINDOWS_JSON = "capture_blocked_window_signatures_v1"
     const val KEY_RECENT_WINDOWS_JSON = "capture_recent_window_signatures_v1"
+    const val KEY_SMS_ACCESS_DEFAULT_MIGRATED_V2 = "capture_sms_access_default_migrated_v2"
     const val SMS_REPRESENTATIVE_PACKAGE = "com.android.mms"
 
     private const val MAX_CUSTOM_APPS = 200
@@ -115,11 +116,11 @@ object CaptureAppWhitelistManager {
     }
 
     private val builtInPresets: List<CaptureAppWhitelistEntry> = listOf(
-        // 第一梯队：核心支付、系统短信与主流银行（默认双通道全开）
+        // 第一梯队：核心支付与主流银行默认双通道全开；系统短信默认仅开通知、关闭无障碍自动扫屏避免看短信二次重记（AC-1）
         preset("com.tencent.mm", "微信", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
         preset("com.eg.android.AlipayGphone", "支付宝", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
         preset("com.unionpay", "云闪付", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
-        preset(SMS_REPRESENTATIVE_PACKAGE, "系统短信（955xx 银行扣款）", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
+        preset(SMS_REPRESENTATIVE_PACKAGE, "系统短信（955xx 银行扣款）", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = false),
         preset("cmb.pb", "招商银行", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
         preset("com.cmblife", "掌上生活", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
         preset("com.icbc", "工商银行", CaptureAppGroup.CORE_PAYMENT_AND_BANK, notif = true, access = true),
@@ -168,7 +169,7 @@ object CaptureAppWhitelistManager {
     private var smsNotificationEnabled: Boolean = true
 
     @Volatile
-    private var smsAccessibilityEnabled: Boolean = true
+    private var smsAccessibilityEnabled: Boolean = false
 
     @Volatile
     private var cachedSystemDefaultSmsPkg: String = ""
@@ -241,17 +242,24 @@ object CaptureAppWhitelistManager {
 
         val raw = sp.getString(KEY_WHITELIST_JSON, null)
         if (raw.isNullOrBlank()) {
+            sp.edit().putBoolean(KEY_SMS_ACCESS_DEFAULT_MIGRATED_V2, true).apply()
             applyAndPersist(builtInPresets)
             return
         }
         val decoded = runCatching {
             jsonCodec.decodeFromString<List<CaptureAppWhitelistEntry>>(raw)
         }.getOrNull()
-        val normalized = if (decoded != null) {
-            normalizeAndMergeWithPresets(decoded)
+        val migratedDecoded = if (decoded != null && !sp.getBoolean(KEY_SMS_ACCESS_DEFAULT_MIGRATED_V2, false)) {
+            migrateLegacyDefaultSmsAccessibilityIfNeeded(decoded)
+        } else {
+            decoded
+        }
+        val normalized = if (migratedDecoded != null) {
+            normalizeAndMergeWithPresets(migratedDecoded)
         } else {
             builtInPresets
         }
+        sp.edit().putBoolean(KEY_SMS_ACCESS_DEFAULT_MIGRATED_V2, true).apply()
         applyAndPersist(normalized)
     }
 
@@ -606,6 +614,21 @@ object CaptureAppWhitelistManager {
         fastBlockedWindowKeys = list.mapTo(HashSet(list.size)) { it.signatureKey }
         if (persist) {
             prefs?.edit()?.putString(KEY_BLOCKED_WINDOWS_JSON, jsonCodec.encodeToString(list))?.apply()
+        }
+    }
+
+    internal fun migrateLegacyDefaultSmsAccessibilityIfNeeded(
+        savedEntries: List<CaptureAppWhitelistEntry>
+    ): List<CaptureAppWhitelistEntry> {
+        return savedEntries.map { entry ->
+            if (entry.packageName.trim() == SMS_REPRESENTATIVE_PACKAGE &&
+                entry.enableNotification &&
+                entry.enableAccessibility
+            ) {
+                entry.copy(enableAccessibility = false)
+            } else {
+                entry
+            }
         }
     }
 
