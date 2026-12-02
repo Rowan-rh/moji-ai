@@ -33,10 +33,11 @@ class CaptureAppWhitelistManagerTest {
         assertTrue(CaptureAppWhitelistManager.isNotificationAllowed("cmb.pb"))
         assertTrue(CaptureAppWhitelistManager.isAccessibilityAllowed("cmb.pb"))
 
-        // 系统短信代表项自动联动常见国产 ROM 短信包名
+        // 系统短信代表项自动联动常见国产 ROM 短信包名（AC-1：默认开启通知、关闭无障碍自动扫屏防看短信二次重记）
         assertTrue(CaptureAppWhitelistManager.isNotificationAllowed("com.android.mms"))
         assertTrue(CaptureAppWhitelistManager.isNotificationAllowed("com.oplus.mms"))
-        assertTrue(CaptureAppWhitelistManager.isAccessibilityAllowed("com.google.android.apps.messaging"))
+        assertFalse(CaptureAppWhitelistManager.isAccessibilityAllowed("com.android.mms"))
+        assertFalse(CaptureAppWhitelistManager.isAccessibilityAllowed("com.google.android.apps.messaging"))
 
         // 第二梯队：电商与外卖 -> 默认仅开通知，关闭无障碍自动扫屏防误触
         listOf(
@@ -189,5 +190,49 @@ class CaptureAppWhitelistManagerTest {
         val legacyParsed = BackupAndCsvTransferEngine.parseFullBackupJson(legacySnapshotJson)
         assertNotNull(legacyParsed)
         assertEquals("", legacyParsed!!.third.captureWhitelistJson)
+    }
+
+    @Test
+    fun legacyDefaultSmsAccessibility_migratesLosslesslyWhilePreservingCustomUserEdits() {
+        val legacySavedUnmodified = listOf(
+            CaptureAppWhitelistEntry(
+                packageName = CaptureAppWhitelistManager.SMS_REPRESENTATIVE_PACKAGE,
+                appName = "系统短信（955xx 银行扣款）",
+                group = CaptureAppGroup.CORE_PAYMENT_AND_BANK,
+                enableNotification = true,
+                enableAccessibility = true,
+                isCustom = false
+            ),
+            CaptureAppWhitelistEntry(
+                packageName = "com.eg.android.AlipayGphone",
+                appName = "支付宝",
+                group = CaptureAppGroup.CORE_PAYMENT_AND_BANK,
+                enableNotification = true,
+                enableAccessibility = false,
+                isCustom = false
+            )
+        )
+        val migrated = CaptureAppWhitelistManager.normalizeAndMergeWithPresets(
+            CaptureAppWhitelistManager.migrateLegacyDefaultSmsAccessibilityIfNeeded(legacySavedUnmodified)
+        )
+        val smsAfterMigration = migrated.first { it.packageName == CaptureAppWhitelistManager.SMS_REPRESENTATIVE_PACKAGE }
+        val alipayAfterMigration = migrated.first { it.packageName == "com.eg.android.AlipayGphone" }
+        assertTrue(smsAfterMigration.enableNotification)
+        assertFalse("Unmodified legacy SMS default (notif=true, access=true) must migrate to access=false", smsAfterMigration.enableAccessibility)
+        assertFalse("User-customized Alipay setting must remain untouched", alipayAfterMigration.enableAccessibility)
+
+        // 若用户曾主动关闭短信通知而仅保留无障碍（非默认组合），无损保留用户选择
+        val userModifiedSms = listOf(
+            CaptureAppWhitelistEntry(
+                packageName = CaptureAppWhitelistManager.SMS_REPRESENTATIVE_PACKAGE,
+                appName = "系统短信",
+                group = CaptureAppGroup.CORE_PAYMENT_AND_BANK,
+                enableNotification = false,
+                enableAccessibility = true
+            )
+        )
+        val preserved = CaptureAppWhitelistManager.migrateLegacyDefaultSmsAccessibilityIfNeeded(userModifiedSms).single()
+        assertFalse(preserved.enableNotification)
+        assertTrue(preserved.enableAccessibility)
     }
 }
