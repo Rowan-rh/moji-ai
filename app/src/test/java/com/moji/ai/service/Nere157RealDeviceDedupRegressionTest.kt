@@ -17,6 +17,7 @@ import com.moji.ai.data.repository.LedgerTransactionStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -192,8 +193,10 @@ class Nere157RealDeviceDedupRegressionTest {
             capturedAtMillis = tMeituan + 5 * 60_000L
         )
         assertNotNull(meituanOrder)
+        assertEquals("480192837465019283", meituanOrder!!.orderKey)
         assertNotNull(wechatForMeituan)
-        assertEquals(meituanOrder!!.id, wechatForMeituan!!.id)
+        assertEquals(meituanOrder.id, wechatForMeituan!!.id)
+        assertEquals("480192837465019283", wechatForMeituan.orderKey)
         assertEquals(4L, wechatForMeituan.sourceWalletId)
         assertEquals(2, store.getAllTransactions().size)
 
@@ -681,6 +684,215 @@ class Nere157RealDeviceDedupRegressionTest {
         assertEquals("西安轨道交通", parsedMp.merchant)
         assertFalse("Coupon banner must not pollute structured note", parsedMp.note.contains("满减券"))
         assertFalse("Coupon banner must not pollute structured note", parsedMp.note.contains("待领取"))
+    }
+
+    @Test
+    fun b1_sameCardSmsFiveMinutesApartAndConsecutiveRemittanceReceipts_neverSilentlySwallowed() = runBlocking {
+        // 1. 相隔 5 分钟刷同一张尾号 3354 信用卡消费 10.00 元（哪怕在地铁出站后同时送达手机），正文带不同显式时间 08:10 vs 08:15 -> 必须独立入账 2 笔
+        val tArrive = localMillis(2026, Calendar.DECEMBER, 2, 8, 20, 0)
+        val cmbBefore = store.getWalletBalance(4L)
+        val sms1 = coordinator.processCapturedEventForTest(
+            rawText = "【招商银行】您账户3354于12月02日08:10在【西安地铁】消费人民币10.00元",
+            packageName = "com.android.mms",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tArrive
+        )
+        val sms2 = coordinator.processCapturedEventForTest(
+            rawText = "【招商银行】您账户3354于12月02日08:15在【西安地铁】消费人民币10.00元",
+            packageName = "com.android.mms",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tArrive + 1_500L
+        )
+        assertNotNull(sms1)
+        assertNotNull(sms2)
+        assertNotEquals("Two explicit-time SMS 5 minutes apart must NOT be swallowed", sms1!!.id, sms2!!.id)
+        assertEquals(cmbBefore + 2_000L, store.getWalletBalance(4L))
+
+        // 2. 连续两笔带显式秒级时间的无单号微信 RemittanceDetailUI 转账收款（13:31:05 与 13:35:10 同收 24.00 元）-> 必须独立入账 2 笔 INCOME
+        val wxBefore = store.getWalletBalance(1L)
+        val tRecv1 = localMillis(2026, Calendar.DECEMBER, 2, 13, 31, 5)
+        val tRecv2 = localMillis(2026, Calendar.DECEMBER, 2, 13, 35, 10)
+        val remit1 = coordinator.processCapturedEventForTest(
+            rawText = "你已收款，资金已存入零钱 | ￥24.00 | 转账时间 | 2026-12-02 13:31:05 | 收款时间 | 2026-12-02 13:31:06 | 查看零钱",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_ACCESSIBILITY",
+            verifiedActivity = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            capturedAtMillis = tRecv1 + 1_000L
+        )
+        val remit2 = coordinator.processCapturedEventForTest(
+            rawText = "你已收款，资金已存入零钱 | ￥24.00 | 转账时间 | 2026-12-02 13:35:08 | 收款时间 | 2026-12-02 13:35:10 | 查看零钱",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_ACCESSIBILITY",
+            verifiedActivity = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            capturedAtMillis = tRecv2 + 1_000L
+        )
+        assertNotNull(remit1)
+        assertNotNull(remit2)
+        assertNotEquals("Consecutive RemittanceDetailUI receipts 4m05s apart must NOT be swallowed", remit1!!.id, remit2!!.id)
+        assertEquals(wxBefore + 4_800L, store.getWalletBalance(1L))
+
+        // 3. 同一应用（微信）相隔 3 分钟收到两笔无显式文本时间的同额二维码收款通知 -> 必须独立入账 2 笔
+        val tQr = localMillis(2026, Calendar.DECEMBER, 2, 15, 0, 0)
+        val qr1 = coordinator.processCapturedEventForTest(
+            rawText = "微信收款助手 | 二维码收款到账12.00元",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tQr
+        )
+        val qr2 = coordinator.processCapturedEventForTest(
+            rawText = "微信收款助手 | 二维码收款到账12.00元",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tQr + 3 * 60_000L
+        )
+        assertNotNull(qr1)
+        assertNotNull(qr2)
+        assertNotEquals("Same-app notifications without explicit time 3m apart must record 2 bills", qr1!!.id, qr2!!.id)
+        assertEquals(6, store.getAllTransactions().size)
+    }
+
+    @Test
+    fun b2_ocrOrderKeyGuard_rejectsDistinctNonSequentialAndFiveMinApartDigitKeys() = runBlocking {
+        // 1. 等长全数字合法非连号单号（...0001 vs ...0003、...8301 vs ...8351）绝不因编辑距离 <=2 被误判为 OCR 误差
+        assertFalse(
+            CapturePipelineCoordinator.isNearOcrOrderKeyMatch(
+                "4200002975202612020900050001",
+                "4200002975202612020900050003",
+                aIsOcr = false,
+                bIsOcr = true
+            )
+        )
+        assertFalse(
+            CapturePipelineCoordinator.isNearOcrOrderKeyMatch(
+                "4200002975202612020900058301",
+                "4200002975202612020900058351",
+                aIsOcr = true,
+                bIsOcr = false
+            )
+        )
+        // 扩展形近字符（S/5、Z/2、G/6）OCR 误识仍正常匹配
+        assertTrue(
+            CapturePipelineCoordinator.isNearOcrOrderKeyMatch(
+                "420000297S20Z6120209000583G1",
+                "4200002975202612020900058361",
+                aIsOcr = true,
+                bIsOcr = false
+            )
+        )
+
+        val tBase = localMillis(2026, Calendar.DECEMBER, 2, 9, 0, 5)
+        // 2. 非连号同平台单号（...0001 vs ...0003）相隔 20s 连续消费 -> 必须独立入账 2 笔
+        val txNonSeq1 = coordinator.processCapturedEventForTest(
+            rawText = "账单详情 | 全家便利店 | -8.50 | 当前状态 | 支付成功 | 支付方式 | 招商银行信用卡(3354) | 支付时间 | 2026-12-02 09:00:05 | 交易单号 | 4200002975202612020900050001",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_ACCESSIBILITY",
+            capturedAtMillis = tBase + 2_000L
+        )
+        val txNonSeq2 = coordinator.processCapturedEventForTest(
+            rawText = "账单详情 | 全家便利店 | -8.50 | 当前状态 | 支付成功 | 支付方式 | 招商银行信用卡(3354) | 支付时间 | 2026-12-02 09:00:25 | 交易单号 | 4200002975202612020900050003",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_OCR",
+            capturedAtMillis = tBase + 22_000L
+        )
+        assertNotNull(txNonSeq1)
+        assertNotNull(txNonSeq2)
+        assertNotEquals(txNonSeq1!!.id, txNonSeq2!!.id)
+
+        // 3. 相隔 8 分钟、单号内时间戳仅差 1 位数字（...0900050009 vs ...0908050009）且页面带明确不同秒级时间 -> 必须独立入账 2 笔
+        val txMin0 = coordinator.processCapturedEventForTest(
+            rawText = "账单详情 | 罗森便利店 | -6.00 | 当前状态 | 支付成功 | 支付方式 | 招商银行信用卡(3354) | 支付时间 | 2026-12-02 09:00:05 | 交易单号 | 4200002975202612020900050009",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_ACCESSIBILITY",
+            capturedAtMillis = tBase + 3_000L
+        )
+        val txMin8 = coordinator.processCapturedEventForTest(
+            rawText = "账单详情 | 罗森便利店 | -6.00 | 当前状态 | 支付成功 | 支付方式 | 招商银行信用卡(3354) | 支付时间 | 2026-12-02 09:08:05 | 交易单号 | 4200002975202612020908050009",
+            packageName = "com.tencent.mm",
+            captureSource = "AI_OCR",
+            capturedAtMillis = tBase + 8 * 60_000L + 3_000L
+        )
+        assertNotNull(txMin0)
+        assertNotNull(txMin8)
+        assertNotEquals(txMin0!!.id, txMin8!!.id)
+        assertEquals(4, store.getAllTransactions().size)
+    }
+
+    @Test
+    fun b3_b4_paidCashierWithCouponBannerForwardAfterSalesOrderAndQueueResetRace_areProtected() = runBlocking {
+        val tNow = localMillis(2026, Calendar.DECEMBER, 2, 11, 20, 30)
+
+        // 1. B3：附带「你有一个1.05元满减券待领取」横幅的「已支付¥23.41」收银台及「补偿5元优惠券已发放」的退款通知，走真实入口绝不被误杀
+        val paidCashierWithCoupon = "已支付¥23.41 | 奈雪的茶(软件新城店) | 你有一个1.05元满减券待领取 | 支付方式 | 招商银行信用卡(3354) | 完成"
+        assertFalse(
+            AiAccountingEngine.isNonTransactionNotificationOrPromo(
+                paidCashierWithCoupon,
+                "com.tencent.mm",
+                "AI_LIVE_CASHIER"
+            )
+        )
+        coordinator.onRawFinancialEventCaptured(
+            rawText = paidCashierWithCoupon,
+            packageName = "com.tencent.mm",
+            captureSource = "AI_LIVE_CASHIER",
+            capturedAtMillis = tNow,
+            cashierVisitId = 77L
+        )
+
+        val refundWithCompCoupon = "美团外卖 | 您的订单已退款15.00元，补偿5元优惠券已发放"
+        assertFalse(
+            AiAccountingEngine.isNonTransactionNotificationOrPromo(
+                refundWithCompCoupon,
+                "com.sankuai.meituan.takeoutnew",
+                "AI_NOTIFICATION"
+            )
+        )
+        coordinator.onRawFinancialEventCaptured(
+            rawText = refundWithCompCoupon,
+            packageName = "com.sankuai.meituan.takeoutnew",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tNow + 2_000L
+        )
+        coordinator.drainQueuedEventsForTest()
+        assertEquals(2, store.getAllTransactions().size)
+        val recordedCashier = store.getAllTransactions().first { it.amountCents == 2_341L }
+        assertEquals(TransactionType.EXPENSE, recordedCashier.type)
+        assertFalse(recordedCashier.note.contains("满减券"))
+        val recordedRefund = store.getAllTransactions().first { it.amountCents == 1_500L }
+        assertEquals(TransactionType.REFUND_OFFSET, recordedRefund.type)
+
+        // 2. B3：含「收到商品后支持7天无理由退货退款 / 商家收到商品验货后原路退款」的正向电商订单严禁记反为退款
+        val forwardOrderWithAfterSalesCopy = coordinator.processCapturedEventForTest(
+            rawText = "订单详情 | 待收货 | 蓝月亮官方旗舰店 | 深层洁净洗衣液套装 ×1 | 实付款 ¥39.90 | 下单时间 | 2026-12-02 11:18:20 | 订单号码 | 480998877665544332 | 收到商品后支持7天无理由退货退款 | 商家收到商品验货后原路退款 | 支付方式 | 微信支付",
+            packageName = "com.sankuai.meituan",
+            captureSource = "AI_ACCESSIBILITY",
+            capturedAtMillis = tNow + 5_000L
+        )
+        assertNotNull(forwardOrderWithAfterSalesCopy)
+        assertEquals("Forward active order with after-sales policy MUST stay EXPENSE", TransactionType.EXPENSE, forwardOrderWithAfterSalesCopy!!.type)
+        assertEquals("480998877665544332", forwardOrderWithAfterSalesCopy.orderKey)
+
+        // 3. B4：队列入队后立即执行 clearAllTransactionsAndResetState 并发取消校验 -> 清空前旧事件不得写脏库，清空后新事件正常消费
+        repeat(5) { idx ->
+            coordinator.onRawFinancialEventCaptured(
+                rawText = "【招商银行】您账户3354于12月02日11:2${idx}消费人民币${10 + idx}.00元",
+                packageName = "com.android.mms",
+                captureSource = "AI_NOTIFICATION",
+                capturedAtMillis = tNow + 10_000L + idx * 1_000L
+            )
+        }
+        coordinator.clearAllTransactionsAndResetState()
+        coordinator.drainQueuedEventsForTest()
+        assertEquals("Cleared queue must leave 0 stale transactions", 0, store.getAllTransactions().size)
+
+        coordinator.onRawFinancialEventCaptured(
+            rawText = "【招商银行】您账户3354于12月02日11:30在【肯德基】消费人民币29.50元",
+            packageName = "com.android.mms",
+            captureSource = "AI_NOTIFICATION",
+            capturedAtMillis = tNow + 60_000L
+        )
+        coordinator.drainQueuedEventsForTest()
+        assertEquals("Consumer must recover cleanly after reset", 1, store.getAllTransactions().size)
+        assertEquals(2_950L, store.getAllTransactions().single().amountCents)
     }
 
     private fun localMillis(

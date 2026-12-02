@@ -605,7 +605,7 @@ open class PaymentAccessibilityService : AccessibilityService() {
         }
 
         private val PAGE_IDENTITY_ORDER_REGEX = Regex(
-            """(?:交易单号|转账单号|订单编号|订单号|商户单号|商家订单号|支付宝交易号|流水号)\s*(?:[:：,，\s]|\|)*\s*([0-9A-Za-z_-]{10,44})"""
+            """(?:交易单号|转账单号|订单编号|订单号码|订单号|商户单号|商家订单号|商户订单号|支付宝交易号|流水号)\s*(?:[:：,，\s]|\|)*\s*([0-9A-Za-z_-]{10,44})"""
         )
         private val PAGE_IDENTITY_TIME_REGEX = Regex(
             """(?:支付时间|付款时间|下单时间|拼单时间|创建时间|转账时间|收款时间|退款时间)\s*(?:[:：,，\s]|\|)*\s*(20\d{2}[-年/]\d{1,2}[-月/]\d{1,2}日?\s+\d{1,2}[:时]\d{2}(?:[:分]\d{2}秒?)?)"""

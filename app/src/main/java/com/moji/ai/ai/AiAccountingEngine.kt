@@ -140,7 +140,7 @@ class AiAccountingEngine(
         )
 
         private val RECEIVED_REFUND_REGEX = Regex(
-            """收到[^\n|，。；;]{0,28}退款"""
+            """(?<!未|没|商家|卖家)收到(?!货|商品|包裹|快件|物品|退货)(?![^\n|，。；;]{0,20}(?:支持|可享|不满意|验货|寄回))[^\n|，。；;]{0,20}退款"""
         )
 
         private val PROMO_COUPON_ISSUED_REGEX = Regex(
@@ -319,7 +319,7 @@ class AiAccountingEngine(
             "基本医疗统筹", "大病统筹", "公务员补助", "医疗救助", "个账支付", "个人账户支付", "历年账户", "当年账户", "家庭共济", "医疗保险支付",
             "发票类型", "发票信息", "不开发票", "电子普通发票", "交易快照", "商品快照", "收起",
             "支付时间", "付款时间", "转账时间", "收款时间", "创建时间", "到账时间", "退款时间", "下单时间", "拼单时间", "成交时间", "发货时间",
-            "交易单号", "商户单号", "转账单号", "订单号", "商家订单号", "流水号", "订单编号", "支付宝交易号", "快递单号",
+            "交易单号", "商户单号", "转账单号", "订单号码", "订单号", "商家订单号", "商户订单号", "交易流水号", "流水号", "订单编号", "支付宝交易号", "快递单号",
             "商品总价", "商品总额", "商品金额", "商品小计", "小计", "订单总价", "订单金额", "原价", "总价",
             "实付", "实付款", "实付金额", "实扣", "实扣金额", "实际支付", "应付总额", "合计实付", "退款金额", "退回金额",
             "店铺优惠", "平台优惠", "百亿补贴", "官方立减", "百次立减", "随机立减", "笔笔立减", "支付立减", "银行卡立减", "碰一下立减",
@@ -360,7 +360,7 @@ class AiAccountingEngine(
         )
 
         private val txNoRegex = Regex(
-            """(?:交易单号|转账单号|订单号|订单编号|支付宝交易号|交易流水号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
+            """(?:交易单号|转账单号|订单号码|订单号|订单编号|支付宝交易号|交易流水号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
         )
         private val merchantOrderNoRegex = Regex(
             """(?:商户单号|商家订单号|商户订单号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{8,44})"""
@@ -414,7 +414,7 @@ class AiAccountingEngine(
         )
 
         private val NON_REFUND_SAFEGUARD_OR_BUTTON_REGEX = Regex(
-            """(?:(?:\d+天|[一二三四五六七八九十百]+天)(?:无理由|免费|可)?|无理由|免费)退[货款换](?:[，,、/\s]*换货)?|退货包运费(?:保障中|已失效)?|退换?货运费险|退货险|退[货换]无忧|(?:免费|预约)?上门退货|(?:闪电|极速|安心|免举证)退[货款]|随时退(?:款|单)?|过期(?:自动)?退(?:款)?|(?:支持|不支持|不可|无法|拒绝|申请|发起|可享|享)(?:\d+天)?(?:无理由)?(?:退货退款|退货|退款|退单)|退货(?:保障|政策|规则|说明|须知|服务|流程|指南)|退[款换货]/售后|退货/退款|AA收款|发起AA"""
+            """(?:(?:\d+天|[一二三四五六七八九十百]+天)(?:无理由|免费|可)?|无理由|免费)退[货款换](?:[，,、/\s]*(?:退款|退货|换货))*|退货包运费(?:保障中|已失效)?|退换?货运费险|退货险|退[货换]无忧|(?:免费|预约)?上门退货|(?:闪电|极速|安心|免举证)退[货款]|随时退(?:款|单)?|过期(?:自动)?退(?:款)?|(?:支持|不支持|不可|无法|拒绝|申请|发起|可享|享)(?:\d+天)?(?:无理由)?(?:退货退款|退货|退款|退单)|退货(?:保障|政策|规则|说明|须知|服务|流程|指南)|退[款换货]/售后|退货/退款|AA收款|发起AA"""
         )
 
         private val WATERFALL_PRICE_BADGE_REGEX = Regex(
@@ -456,7 +456,13 @@ class AiAccountingEngine(
             val hasExplicitOrderOrTxNo = text.contains("交易单号") ||
                 text.contains("转账单号") ||
                 text.contains("订单编号") ||
-                text.contains("商户单号")
+                text.contains("订单号码") ||
+                text.contains("订单号") ||
+                text.contains("商户单号") ||
+                text.contains("商家订单号") ||
+                text.contains("商户订单号") ||
+                text.contains("支付宝交易号") ||
+                text.contains("交易流水号")
             if (!hasExplicitOrderOrTxNo && (
                     text.contains("已转账为准") ||
                         text.contains("以转账为准") ||
@@ -468,8 +474,11 @@ class AiAccountingEngine(
                 return true
             }
 
-            // 2b. 发券/奖品/红包到账诱导/活动福利通知硬拦截（AC-4：仅在无真实已完成扣款/退款/收款强信号时拦截，避免误杀附带积分横幅的真实账单）
+            // 2b. 发券/奖品/红包到账诱导/活动福利通知硬拦截（AC-4：仅在无真实已完成扣款/退款/收款强信号时拦截，避免误杀附带领券横幅的真实账单）
+            val hasStructuredOrderPaidAndTime = (text.contains("实付款") || text.contains("实付")) &&
+                (text.contains("下单时间") || text.contains("支付时间") || text.contains("付款时间"))
             val hasGenuineCompletedTxSignal = hasExplicitOrderOrTxNo ||
+                hasStructuredOrderPaidAndTime ||
                 Regex("""(?:你|您)有一笔\s*[0-9]+(?:\.[0-9]{1,2})?\s*元的?(?:支出|收入|退款|入账)""").containsMatchIn(text) ||
                 RECEIVED_REFUND_REGEX.containsMatchIn(text) ||
                 text.contains("发生退款") ||
@@ -479,10 +488,23 @@ class AiAccountingEngine(
                 text.contains("扣款成功") ||
                 text.contains("转账成功") ||
                 text.contains("收款成功") ||
+                text.contains("拼单成功") ||
+                text.contains("代付成功") ||
+                text.contains("还款成功") ||
+                text.contains("已支付") ||
+                text.contains("已付款") ||
                 text.contains("你已收款") ||
+                text.contains("对方已收钱") ||
+                text.contains("已收钱") ||
                 text.contains("资金已存入零钱") ||
+                text.contains("已存入零钱") ||
                 text.contains("退款成功") ||
                 text.contains("已全额退款") ||
+                text.contains("已退款") ||
+                text.contains("退款到账") ||
+                text.contains("退款入账") ||
+                text.contains("退款通知") ||
+                text.contains("已退单") ||
                 text.contains("消费撤销") ||
                 text.contains("交易冲正") ||
                 text.contains("预授权完成") ||
@@ -1555,7 +1577,7 @@ $recentDesc
             tokens = tokens,
             fullText = strippedText,
             regex = txNoRegex,
-            labels = listOf("交易单号", "订单号", "订单编号", "转账单号", "支付宝交易号", "交易流水号", "流水号")
+            labels = listOf("交易单号", "订单号码", "订单号", "订单编号", "转账单号", "支付宝交易号", "交易流水号", "流水号")
         )
         val extractedMerchantOrderNo = extractOrderNumberField(
             tokens = tokens,
@@ -1754,7 +1776,7 @@ $recentDesc
                 for (kw in refundTriggerKeywords) {
                     if (textWithoutActionButtons.contains(kw)) add(kw)
                 }
-                if (matchedReceivedRefundPhrase.isNotEmpty()) {
+                if (!hasForwardActiveOrderStatus && matchedReceivedRefundPhrase.isNotEmpty()) {
                     add(matchedReceivedRefundPhrase)
                 }
                 if (!hasForwardActiveOrderStatus && textWithoutActionButtons.contains("退货")) {
@@ -1787,7 +1809,7 @@ $recentDesc
             textWithoutActionButtons.contains("退单通知") ||
             textWithoutActionButtons.contains("退款提醒") ||
             textWithoutActionButtons.contains("发生退款") ||
-            matchedReceivedRefundPhrase.isNotEmpty() ||
+            (!hasForwardActiveOrderStatus && matchedReceivedRefundPhrase.isNotEmpty()) ||
             textWithoutActionButtons.contains("消费撤销") ||
             textWithoutActionButtons.contains("交易冲正") ||
             textWithoutActionButtons.contains("冲正") ||

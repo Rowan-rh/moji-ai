@@ -329,6 +329,7 @@ class CapturePipelineCoordinator internal constructor(
     private val pipelineMutex = Mutex()
     private val pendingEvents = ArrayDeque<QueuedCaptureEvent>()
     private var activeConsumerToken: Any? = null
+    @Volatile
     private var consumerJob: Job? = null
 
     private data class QueuedCaptureEvent(
@@ -350,10 +351,10 @@ class CapturePipelineCoordinator internal constructor(
     )
     private val numberRegex = Regex("""[0-9]+(\.[0-9]{1,2})?""")
     private val txNumberRegex = Regex(
-        """(?:交易单号|订单号|转账单号|商户单号|商家订单号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
+        """(?:交易单号|订单号码|订单号|订单编号|转账单号|商户单号|商家订单号|商户订单号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
     )
 
-    suspend fun clearAllTransactionsAndResetState(context: android.content.Context) {
+    suspend fun clearAllTransactionsAndResetState(context: android.content.Context? = null) {
         synchronized(pendingLock) {
             consumerJob?.cancel()
             consumerJob = null
@@ -371,11 +372,13 @@ class CapturePipelineCoordinator internal constructor(
             pendingDuplicateCandidates.clear()
             PaymentAccessibilityService.instance?.resetDispatchedState()
             _observabilityLogs.value = emptyList()
-            runCatching {
-                val dir = java.io.File(context.filesDir, "bill_screenshots")
-                dir.listFiles()?.forEach { f ->
-                    if (BillScreenshotStorage.isSafeScreenshotFile(f, context)) {
-                        f.delete()
+            if (context != null) {
+                runCatching {
+                    val dir = java.io.File(context.filesDir, "bill_screenshots")
+                    dir.listFiles()?.forEach { f ->
+                        if (BillScreenshotStorage.isSafeScreenshotFile(f, context)) {
+                            f.delete()
+                        }
                     }
                 }
             }
@@ -816,17 +819,14 @@ class CapturePipelineCoordinator internal constructor(
             capturedAtMillis = capturedAtMillis,
             upstreamContext = upstreamContext
         )
-        val startToken: Any? = synchronized(pendingLock) {
+        synchronized(pendingLock) {
             pendingEvents.addLast(queuedEvent)
             if (activeConsumerToken == null) {
-                Any().also { activeConsumerToken = it }
-            } else {
-                null
-            }
-        }
-        if (startToken != null) {
-            consumerJob = scope.launch {
-                consumePendingEventsLoop(startToken)
+                val startToken = Any()
+                activeConsumerToken = startToken
+                consumerJob = scope.launch {
+                    consumePendingEventsLoop(startToken)
+                }
             }
         }
     }
@@ -965,15 +965,19 @@ class CapturePipelineCoordinator internal constructor(
     }
 
     internal suspend fun drainQueuedEventsForTest() {
-        consumerJob?.join()
-        val drainToken: Any? = synchronized(pendingLock) {
-            if (pendingEvents.isNotEmpty() && activeConsumerToken == null) {
-                Any().also { activeConsumerToken = it }
-            } else {
-                null
+        while (true) {
+            val jobToWait = synchronized(pendingLock) { consumerJob }
+            if (jobToWait != null) {
+                jobToWait.join()
+                continue
             }
-        }
-        if (drainToken != null) {
+            val drainToken: Any = synchronized(pendingLock) {
+                if (pendingEvents.isEmpty() || activeConsumerToken != null) {
+                    null
+                } else {
+                    Any().also { activeConsumerToken = it }
+                }
+            } ?: return
             consumePendingEventsLoop(drainToken)
         }
     }
@@ -990,6 +994,7 @@ class CapturePipelineCoordinator internal constructor(
                     val head = pendingEvents.removeFirstOrNull()
                     if (head == null) {
                         activeConsumerToken = null
+                        consumerJob = null
                         finishedCleanly = true
                         return
                     }
@@ -997,6 +1002,13 @@ class CapturePipelineCoordinator internal constructor(
                 }
                 try {
                     pipelineMutex.withLock {
+                        val tokenStillValid = synchronized(pendingLock) {
+                            activeConsumerToken === myToken
+                        }
+                        if (!tokenStillValid) {
+                            BillScreenshotStorage.deleteIfExists(nextEvent.screenshotPath)
+                            return@withLock
+                        }
                         executeAiPipeline(
                             mergedText = nextEvent.taggedText,
                             packageName = nextEvent.packageName,
@@ -1018,19 +1030,18 @@ class CapturePipelineCoordinator internal constructor(
             }
         } finally {
             if (!finishedCleanly) {
-                val restartToken: Any? = synchronized(pendingLock) {
-                    if (activeConsumerToken !== myToken) {
-                        null
-                    } else if (pendingEvents.isEmpty()) {
-                        activeConsumerToken = null
-                        null
-                    } else {
-                        Any().also { activeConsumerToken = it }
-                    }
-                }
-                if (restartToken != null) {
-                    consumerJob = scope.launch {
-                        consumePendingEventsLoop(restartToken)
+                synchronized(pendingLock) {
+                    if (activeConsumerToken === myToken) {
+                        if (pendingEvents.isEmpty()) {
+                            activeConsumerToken = null
+                            consumerJob = null
+                        } else {
+                            val restartToken = Any()
+                            activeConsumerToken = restartToken
+                            consumerJob = scope.launch {
+                                consumePendingEventsLoop(restartToken)
+                            }
+                        }
                     }
                 }
             }
@@ -1193,6 +1204,12 @@ class CapturePipelineCoordinator internal constructor(
 
         // 规则 1：检查订单唯一 Key (`orderKey` / `transactionNo` / `merchantOrderNo`) 交叉命中（含 AI_OCR ≥14 位长单号编辑距离 ≤2 形近容错）
         val incomingIsOcr = captureSource == "AI_OCR" || mergedText.contains("[AI_OCR")
+        val incomingExplicitTime = resolveExplicitTimePrecision(
+            tx = parsedTx,
+            rawText = mergedText,
+            captureSourceHint = captureSource,
+            refMillisHint = capturedAtMillis
+        )
         if (resolvedOrderKey.isNotBlank()) {
             duplicateMatchedTx = repository.findTransactionByOrderKey(resolvedOrderKey)
                 ?: repository.findTransactionByNo(resolvedOrderKey)
@@ -1229,6 +1246,22 @@ class CapturePipelineCoordinator internal constructor(
                     val incomingTail = extractExplicitCardTail4("${parsedTx.paymentMethodRaw} | $mergedText")
                     if (existingTail.isNotBlank() && incomingTail.isNotBlank() && existingTail != incomingTail) {
                         return@firstOrNull false
+                    }
+                    val existingExplicitTime = resolveExplicitTimePrecision(
+                        tx = existing,
+                        rawText = existing.rawCapturedText,
+                        captureSourceHint = existing.captureSource,
+                        refMillisHint = existing.capturedAtMillis
+                    )
+                    if (existingExplicitTime.hasExplicitTime && incomingExplicitTime.hasExplicitTime) {
+                        val maxExplicitDiffMs = if (existingExplicitTime.hasSecondPrecision && incomingExplicitTime.hasSecondPrecision) {
+                            65_000L
+                        } else {
+                            90_000L
+                        }
+                        if (abs(existing.timestamp - parsedTx.timestamp) > maxExplicitDiffMs) {
+                            return@firstOrNull false
+                        }
                     }
                     val existingIsOcr = existing.captureSource == "AI_OCR" || existing.rawCapturedText.contains("[AI_OCR")
                     val existingKeys = listOf(existing.orderKey, existing.transactionNo, existing.merchantOrderNo)
@@ -1395,6 +1428,41 @@ class CapturePipelineCoordinator internal constructor(
                     if (!areMerchantsCompatibleForPaymentDedup(existing, parsedTx, mergedText)) {
                         return false
                     }
+                    val existingExplicitTime = resolveExplicitTimePrecision(
+                        tx = existing,
+                        rawText = existing.rawCapturedText,
+                        captureSourceHint = existing.captureSource,
+                        refMillisHint = existing.capturedAtMillis
+                    )
+                    // 1) 若新旧记录均提取到明确文本交易时间，严格按交易时钟容差判定（双秒级 <= 65s，含分钟级 <= 90s），禁止把相隔数分钟的两笔真实消费/收款静默吞并
+                    if (existingExplicitTime.hasExplicitTime && incomingExplicitTime.hasExplicitTime) {
+                        return if (existingExplicitTime.hasSecondPrecision && incomingExplicitTime.hasSecondPrecision) {
+                            abs(existing.timestamp - parsedTx.timestamp) <= 65_000L
+                        } else {
+                            abs(existing.timestamp - parsedTx.timestamp) <= 90_000L ||
+                                (existing.timestamp / 60_000L == parsedTx.timestamp / 60_000L)
+                        }
+                    }
+                    // 2) 若双方均为同一应用发出的无显式时间通知（如连续收到两笔微信二维码收款通知），窗口收敛为 65s
+                    val existingIsNotification = existing.captureSource == "AI_NOTIFICATION" ||
+                        existing.rawCapturedText.contains("[AI_NOTIFICATION")
+                    val incomingIsNotification = captureSource == "AI_NOTIFICATION" ||
+                        mergedText.contains("[AI_NOTIFICATION")
+                    val existingPkg = CAPTURED_PACKAGE_TAG_REGEX.find(existing.rawCapturedText)
+                        ?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    val incomingPkg = packageName.trim().ifBlank {
+                        CAPTURED_PACKAGE_TAG_REGEX.find(mergedText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    }
+                    if (!existingExplicitTime.hasExplicitTime &&
+                        !incomingExplicitTime.hasExplicitTime &&
+                        existingIsNotification &&
+                        incomingIsNotification &&
+                        existingPkg.isNotBlank() &&
+                        existingPkg == incomingPkg
+                    ) {
+                        return abs(existing.timestamp - parsedTx.timestamp) <= 65_000L
+                    }
+                    // 3) 跨应用/跨通道且至少一方缺失显式文本时间时，启用 10 分钟支付通道融合窗口
                     val isPaymentTimeMatch = abs(existing.timestamp - parsedTx.timestamp) <= PAYMENT_CHANNEL_DEDUP_WINDOW_MS ||
                         (existing.timestamp / 60_000L == parsedTx.timestamp / 60_000L)
                     val isCapturedTimeMatch = existing.capturedAtMillis > 0L &&
@@ -2279,6 +2347,44 @@ class CapturePipelineCoordinator internal constructor(
         return if (visitId.isNotEmpty()) "$pkg#v$visitId" else ""
     }
 
+    private data class ExplicitTimePrecision(
+        val hasExplicitTime: Boolean,
+        val hasSecondPrecision: Boolean
+    )
+
+    private fun resolveExplicitTimePrecision(
+        tx: TransactionEntity,
+        rawText: String,
+        captureSourceHint: String,
+        refMillisHint: Long
+    ): ExplicitTimePrecision {
+        val effectiveSrc = captureSourceHint.ifBlank { tx.captureSource }
+        val isUncalibratedLiveCashier = effectiveSrc == "AI_LIVE_CASHIER" || isUnnumberedLiveCashierOrigin(tx)
+        if (isUncalibratedLiveCashier || isDateOnlyFallbackTimestamp(tx.timestamp)) {
+            return ExplicitTimePrecision(hasExplicitTime = false, hasSecondPrecision = false)
+        }
+        val refMs = refMillisHint.takeIf { it > 0L }
+            ?: tx.capturedAtMillis.takeIf { it > 0L }
+            ?: tx.timestamp
+        if (AiAccountingEngine.hasExplicitOccurredTime(rawText, refMs)) {
+            return ExplicitTimePrecision(
+                hasExplicitTime = true,
+                hasSecondPrecision = hasExplicitSecondTimeInText(rawText)
+            )
+        }
+        if (effectiveSrc == "AI_FUSED" &&
+            tx.timestamp % 1_000L == 0L &&
+            tx.capturedAtMillis > 0L &&
+            tx.timestamp != tx.capturedAtMillis
+        ) {
+            return ExplicitTimePrecision(
+                hasExplicitTime = true,
+                hasSecondPrecision = tx.timestamp % 60_000L != 0L
+            )
+        }
+        return ExplicitTimePrecision(hasExplicitTime = false, hasSecondPrecision = false)
+    }
+
     private fun hasExplicitSecondTimeInText(rawText: String): Boolean =
         EXPLICIT_SECOND_TIME_REGEX.containsMatchIn(rawText)
 
@@ -3134,6 +3240,9 @@ class CapturePipelineCoordinator internal constructor(
                 val mapped = when (ch) {
                     'O', 'Q', 'D' -> '0'
                     'I', 'L', '|' -> '1'
+                    'Z' -> '2'
+                    'S' -> '5'
+                    'G' -> '6'
                     'B' -> '8'
                     else -> ch
                 }
@@ -3182,19 +3291,42 @@ class CapturePipelineCoordinator internal constructor(
             if (cleanA.length < 14 || cleanB.length < 14) return false
             if (abs(cleanA.length - cleanB.length) > 2) return false
             if (cleanA.equals(cleanB, ignoreCase = true)) return true
-            // 保护全数字顺序递增单号（如 ...0001 vs ...0002）不被误判为 OCR 误差
-            if (cleanA.length == cleanB.length &&
-                cleanA.all { it.isDigit() } &&
-                cleanB.all { it.isDigit() } &&
-                cleanA.dropLast(1) == cleanB.dropLast(1) &&
-                abs(cleanA.last().code - cleanB.last().code) == 1
-            ) {
+
+            val bothPureDigits = cleanA.all { it.isDigit() } && cleanB.all { it.isDigit() }
+            // 等长合法全数字单号且不相等（如 ...0001 vs ...0003、...8301 vs ...8351、单号内时间戳差 1 位），严禁通过编辑距离吞并
+            if (bothPureDigits && cleanA.length == cleanB.length) {
                 return false
             }
+            // 等长但仅在纯数字位上存在差异（如带固定前缀的商户单号 XP202612020001 vs XP202612020003），同样禁止吞并
+            if (cleanA.length == cleanB.length) {
+                var diffCount = 0
+                var allDiffsArePureDigits = true
+                for (i in cleanA.indices) {
+                    val ca = cleanA[i]
+                    val cb = cleanB[i]
+                    if (!ca.equals(cb, ignoreCase = true)) {
+                        diffCount++
+                        if (!ca.isDigit() || !cb.isDigit()) {
+                            allDiffsArePureDigits = false
+                        }
+                    }
+                }
+                if (diffCount > 0 && allDiffsArePureDigits) {
+                    return false
+                }
+            }
+
             val normA = normalizeOcrConfusableChars(cleanA)
             val normB = normalizeOcrConfusableChars(cleanB)
             if (normA == normB) return true
-            return levenshteinDistanceBounded(normA, normB, maxDistance = 2) <= 2
+            val dist = levenshteinDistanceBounded(normA, normB, maxDistance = 2)
+            if (dist > 2) return false
+            // 若双方皆为纯数字且长度相差 1~2 位（OCR 漏扫或多扫 1~2 位数字），要求纯插入/缺失匹配，禁止同时替换不同尾号
+            if (bothPureDigits) {
+                val lenDiff = abs(normA.length - normB.length)
+                return lenDiff in 1..2 && dist == lenDiff
+            }
+            return true
         }
 
         internal fun extractCoreMerchantBrand(rawMerchant: String): String {
