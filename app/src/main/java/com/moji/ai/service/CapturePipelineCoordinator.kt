@@ -327,26 +327,19 @@ class CapturePipelineCoordinator internal constructor(
 
     private val pendingLock = Any()
     private val pipelineMutex = Mutex()
-    private var pendingTexts = mutableListOf<String>()
-    private var pendingPackages = mutableSetOf<String>()
-    private var pendingSources = mutableSetOf<String>()
-    private var pendingSourceLabels = mutableListOf<String>()
-    private var pendingUpstreamContext: UpstreamWindowCaptureContext? = null
-    private var pendingScreenshotPath: String = ""
-    private var pendingScreenshotSha256: String = ""
-    private var pendingCapturedAtMillis: Long = 0L
-    private var debounceJob: Job? = null
+    private val pendingEvents = ArrayDeque<QueuedCaptureEvent>()
+    private var activeConsumerToken: Any? = null
+    @Volatile
+    private var consumerJob: Job? = null
 
-    private data class DrainedCaptureBatch(
-        val mergedText: String,
-        val primaryPackage: String,
-        val mergedSource: String,
-        val batchSize: Int,
-        val mergedSourceLabels: List<String>,
-        val upstreamContext: UpstreamWindowCaptureContext?,
+    private data class QueuedCaptureEvent(
+        val taggedText: String,
+        val packageName: String,
+        val captureSource: String,
         val screenshotPath: String,
         val screenshotSha256: String,
-        val capturedAtMillis: Long
+        val capturedAtMillis: Long,
+        val upstreamContext: UpstreamWindowCaptureContext?
     )
 
     private val _observabilityLogs = MutableStateFlow(defaultDiagnosticSeedLogs())
@@ -358,22 +351,18 @@ class CapturePipelineCoordinator internal constructor(
     )
     private val numberRegex = Regex("""[0-9]+(\.[0-9]{1,2})?""")
     private val txNumberRegex = Regex(
-        """(?:交易单号|订单号|转账单号|商户单号|商家订单号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
+        """(?:交易单号|订单号码|订单号|订单编号|转账单号|商户单号|商家订单号|商户订单号|流水号)\s*(?:\||[:：])?\s*([0-9A-Za-z_-]{10,44})"""
     )
 
-    suspend fun clearAllTransactionsAndResetState(context: android.content.Context) {
+    suspend fun clearAllTransactionsAndResetState(context: android.content.Context? = null) {
         synchronized(pendingLock) {
-            debounceJob?.cancel()
-            debounceJob = null
-            BillScreenshotStorage.deleteIfExists(pendingScreenshotPath)
-            pendingTexts.clear()
-            pendingPackages.clear()
-            pendingSources.clear()
-            pendingSourceLabels.clear()
-            pendingUpstreamContext = null
-            pendingScreenshotPath = ""
-            pendingScreenshotSha256 = ""
-            pendingCapturedAtMillis = 0L
+            consumerJob?.cancel()
+            consumerJob = null
+            activeConsumerToken = null
+            pendingEvents.forEach { ev ->
+                BillScreenshotStorage.deleteIfExists(ev.screenshotPath)
+            }
+            pendingEvents.clear()
         }
         pipelineMutex.withLock {
             repository.clearAllTransactionsAndEvidences()
@@ -383,11 +372,13 @@ class CapturePipelineCoordinator internal constructor(
             pendingDuplicateCandidates.clear()
             PaymentAccessibilityService.instance?.resetDispatchedState()
             _observabilityLogs.value = emptyList()
-            runCatching {
-                val dir = java.io.File(context.filesDir, "bill_screenshots")
-                dir.listFiles()?.forEach { f ->
-                    if (BillScreenshotStorage.isSafeScreenshotFile(f, context)) {
-                        f.delete()
+            if (context != null) {
+                runCatching {
+                    val dir = java.io.File(context.filesDir, "bill_screenshots")
+                    dir.listFiles()?.forEach { f ->
+                        if (BillScreenshotStorage.isSafeScreenshotFile(f, context)) {
+                            f.delete()
+                        }
                     }
                 }
             }
@@ -810,61 +801,31 @@ class CapturePipelineCoordinator internal constructor(
         }
         recentProcessedFingerprints[exactHash] = now
 
-        // 无障碍页面、收银台完成页与端侧 OCR 已经是完整页面文本，0ms 立即直通解析（消除人为等待延迟）；
-        // 仅系统通知栏通道保留 220ms 短窗口以合并同一时刻到达的微信+银行双通知。
-        val waitWindowMs = if (
-            captureSource == "AI_ACCESSIBILITY" ||
-            captureSource == "AI_OCR" ||
-            captureSource == "AI_LIVE_CASHIER"
-        ) 0L else 220L
-
+        // AC-4 防串台重构：每条通知/无障碍/OCR 事件独立封装入队、逐条串行解析，严禁无条件用 `---` 拼接多条通知导致跨通知借卡号/借金额造假账；
+        // 真正同笔交易的多通道事件统一由下方数据库跨通道融合引擎（RULE_1 / RULE_2A / RULE_2B / RULE_2C）安全精准合并。
+        val taggedLine = buildTaggedCaptureLine(
+            captureSource = captureSource,
+            packageName = packageName,
+            cashierVisitId = cashierVisitId,
+            verifiedActivity = verifiedActivity,
+            cleanedText = cleaned
+        )
+        val queuedEvent = QueuedCaptureEvent(
+            taggedText = taggedLine,
+            packageName = packageName,
+            captureSource = captureSource,
+            screenshotPath = screenshotPath,
+            screenshotSha256 = screenshotSha256,
+            capturedAtMillis = capturedAtMillis,
+            upstreamContext = upstreamContext
+        )
         synchronized(pendingLock) {
-            val taggedLine = buildTaggedCaptureLine(
-                captureSource = captureSource,
-                packageName = packageName,
-                cashierVisitId = cashierVisitId,
-                verifiedActivity = verifiedActivity,
-                cleanedText = cleaned
-            )
-            pendingTexts.add(taggedLine)
-            pendingPackages.add(packageName)
-            pendingSources.add(captureSource)
-            pendingSourceLabels.add("$captureSource($packageName)")
-            if (upstreamContext != null) {
-                pendingUpstreamContext = upstreamContext
-            }
-            if (screenshotPath.isNotBlank()) {
-                if (pendingScreenshotPath.isNotBlank() && pendingScreenshotPath != screenshotPath) {
-                    BillScreenshotStorage.deleteIfExists(pendingScreenshotPath)
-                }
-                pendingScreenshotPath = screenshotPath
-                pendingScreenshotSha256 = screenshotSha256
-            }
-            if (pendingCapturedAtMillis == 0L) {
-                pendingCapturedAtMillis = capturedAtMillis
-            }
-
-            debounceJob?.cancel()
-            debounceJob = scope.launch {
-                if (waitWindowMs > 0L) {
-                    delay(waitWindowMs)
-                }
-                val batch = drainPendingBatch() ?: return@launch
-                // 在独立协程中串行执行 AI 解析与落库，避免新事件 debounceJob.cancel() 中断正在写库的事务
-                scope.launch {
-                    pipelineMutex.withLock {
-                        executeAiPipeline(
-                            mergedText = batch.mergedText,
-                            packageName = batch.primaryPackage,
-                            captureSource = batch.mergedSource,
-                            screenshotPath = batch.screenshotPath,
-                            screenshotSha256 = batch.screenshotSha256,
-                            capturedAtMillis = batch.capturedAtMillis,
-                            batchSize = batch.batchSize,
-                            mergedSourceLabels = batch.mergedSourceLabels,
-                            upstreamContext = batch.upstreamContext
-                        )
-                    }
+            pendingEvents.addLast(queuedEvent)
+            if (activeConsumerToken == null) {
+                val startToken = Any()
+                activeConsumerToken = startToken
+                consumerJob = scope.launch {
+                    consumePendingEventsLoop(startToken)
                 }
             }
         }
@@ -1003,29 +964,87 @@ class CapturePipelineCoordinator internal constructor(
         _observabilityLogs.value = emptyList()
     }
 
-    private fun drainPendingBatch(): DrainedCaptureBatch? {
-        synchronized(pendingLock) {
-            if (pendingTexts.isEmpty()) return null
-            val batch = DrainedCaptureBatch(
-                mergedText = pendingTexts.joinToString("\n---\n"),
-                primaryPackage = pendingPackages.firstOrNull() ?: "unknown",
-                mergedSource = if (pendingSources.size > 1) "AI_MERGED" else pendingSources.first(),
-                batchSize = pendingTexts.size,
-                mergedSourceLabels = pendingSourceLabels.toList(),
-                upstreamContext = pendingUpstreamContext,
-                screenshotPath = pendingScreenshotPath,
-                screenshotSha256 = pendingScreenshotSha256,
-                capturedAtMillis = if (pendingCapturedAtMillis > 0L) pendingCapturedAtMillis else System.currentTimeMillis()
-            )
-            pendingTexts.clear()
-            pendingPackages.clear()
-            pendingSources.clear()
-            pendingSourceLabels.clear()
-            pendingUpstreamContext = null
-            pendingScreenshotPath = ""
-            pendingScreenshotSha256 = ""
-            pendingCapturedAtMillis = 0L
-            return batch
+    internal suspend fun drainQueuedEventsForTest() {
+        while (true) {
+            val jobToWait = synchronized(pendingLock) { consumerJob }
+            if (jobToWait != null) {
+                jobToWait.join()
+                continue
+            }
+            val drainToken: Any = synchronized(pendingLock) {
+                if (pendingEvents.isEmpty() || activeConsumerToken != null) {
+                    null
+                } else {
+                    Any().also { activeConsumerToken = it }
+                }
+            } ?: return
+            consumePendingEventsLoop(drainToken)
+        }
+    }
+
+    private suspend fun consumePendingEventsLoop(myToken: Any) {
+        var finishedCleanly = false
+        try {
+            while (true) {
+                val nextEvent: QueuedCaptureEvent = synchronized(pendingLock) {
+                    if (activeConsumerToken !== myToken) {
+                        finishedCleanly = true
+                        return
+                    }
+                    val head = pendingEvents.removeFirstOrNull()
+                    if (head == null) {
+                        activeConsumerToken = null
+                        consumerJob = null
+                        finishedCleanly = true
+                        return
+                    }
+                    head
+                }
+                try {
+                    pipelineMutex.withLock {
+                        val tokenStillValid = synchronized(pendingLock) {
+                            activeConsumerToken === myToken
+                        }
+                        if (!tokenStillValid) {
+                            BillScreenshotStorage.deleteIfExists(nextEvent.screenshotPath)
+                            return@withLock
+                        }
+                        executeAiPipeline(
+                            mergedText = nextEvent.taggedText,
+                            packageName = nextEvent.packageName,
+                            captureSource = nextEvent.captureSource,
+                            screenshotPath = nextEvent.screenshotPath,
+                            screenshotSha256 = nextEvent.screenshotSha256,
+                            capturedAtMillis = nextEvent.capturedAtMillis,
+                            batchSize = 1,
+                            mergedSourceLabels = listOf("${nextEvent.captureSource}(${nextEvent.packageName})"),
+                            upstreamContext = nextEvent.upstreamContext
+                        )
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    BillScreenshotStorage.deleteIfExists(nextEvent.screenshotPath)
+                    throw e
+                } catch (_: Throwable) {
+                    BillScreenshotStorage.deleteIfExists(nextEvent.screenshotPath)
+                }
+            }
+        } finally {
+            if (!finishedCleanly) {
+                synchronized(pendingLock) {
+                    if (activeConsumerToken === myToken) {
+                        if (pendingEvents.isEmpty()) {
+                            activeConsumerToken = null
+                            consumerJob = null
+                        } else {
+                            val restartToken = Any()
+                            activeConsumerToken = restartToken
+                            consumerJob = scope.launch {
+                                consumePendingEventsLoop(restartToken)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1183,7 +1202,14 @@ class CapturePipelineCoordinator internal constructor(
             return "#${cand.id}[src=${cand.captureSource},amt=${cand.amountCents},visit=$vTag,Δt=${deltaSec}s]"
         }
 
-        // 规则 1：检查订单唯一 Key (`orderKey` / `transactionNo` / `merchantOrderNo`) 交叉命中
+        // 规则 1：检查订单唯一 Key (`orderKey` / `transactionNo` / `merchantOrderNo`) 交叉命中（含 AI_OCR ≥14 位长单号编辑距离 ≤2 形近容错）
+        val incomingIsOcr = captureSource == "AI_OCR" || mergedText.contains("[AI_OCR")
+        val incomingExplicitTime = resolveExplicitTimePrecision(
+            tx = parsedTx,
+            rawText = mergedText,
+            captureSourceHint = captureSource,
+            refMillisHint = capturedAtMillis
+        )
         if (resolvedOrderKey.isNotBlank()) {
             duplicateMatchedTx = repository.findTransactionByOrderKey(resolvedOrderKey)
                 ?: repository.findTransactionByNo(resolvedOrderKey)
@@ -1202,6 +1228,61 @@ class CapturePipelineCoordinator internal constructor(
                 matchedRuleCode = "RULE_1_ORDER_KEY_EXACT"
                 if (traceEnabled) {
                     inspectedCandidatesSummary.add(formatCandidateBrief(duplicateMatchedTx))
+                }
+            } else if (resolvedOrderKey.length >= 14) {
+                val nearOcrCandidates = repository.findTransactionsByAmountAndTimeOrCapturedWindow(
+                    amountCents = parsedTx.amountCents,
+                    occurredAtMillis = parsedTx.timestamp,
+                    capturedAtMillis = capturedAtMillis,
+                    toleranceMillis = PAYMENT_CHANNEL_DEDUP_WINDOW_MS
+                ).filterNot { DedicatedFundManager.isCompositeMedicalPersonalChild(it) }
+                val matchedNearOcr = nearOcrCandidates.firstOrNull { existing ->
+                    if (existing.type != parsedTx.type || existing.currency != parsedTx.currency) return@firstOrNull false
+                    val existingVisit = extractCashierVisitTag(existing.rawCapturedText)
+                    if (incomingVisitTag.isNotBlank() && existingVisit.isNotBlank() && incomingVisitTag != existingVisit) {
+                        return@firstOrNull false
+                    }
+                    val existingTail = extractExplicitCardTail4("${existing.paymentMethodRaw} | ${existing.rawCapturedText}")
+                    val incomingTail = extractExplicitCardTail4("${parsedTx.paymentMethodRaw} | $mergedText")
+                    if (existingTail.isNotBlank() && incomingTail.isNotBlank() && existingTail != incomingTail) {
+                        return@firstOrNull false
+                    }
+                    val existingExplicitTime = resolveExplicitTimePrecision(
+                        tx = existing,
+                        rawText = existing.rawCapturedText,
+                        captureSourceHint = existing.captureSource,
+                        refMillisHint = existing.capturedAtMillis
+                    )
+                    if (existingExplicitTime.hasExplicitTime && incomingExplicitTime.hasExplicitTime) {
+                        val maxExplicitDiffMs = if (existingExplicitTime.hasSecondPrecision && incomingExplicitTime.hasSecondPrecision) {
+                            65_000L
+                        } else {
+                            90_000L
+                        }
+                        if (abs(existing.timestamp - parsedTx.timestamp) > maxExplicitDiffMs) {
+                            return@firstOrNull false
+                        }
+                    }
+                    val existingIsOcr = existing.captureSource == "AI_OCR" || existing.rawCapturedText.contains("[AI_OCR")
+                    val existingKeys = listOf(existing.orderKey, existing.transactionNo, existing.merchantOrderNo)
+                        .map { it.trim() }
+                        .filter { it.length >= 14 }
+                    val incomingKeys = listOf(resolvedOrderKey, parsedTx.transactionNo, parsedTx.merchantOrderNo)
+                        .map { it.trim() }
+                        .filter { it.length >= 14 }
+                    existingKeys.any { ek ->
+                        incomingKeys.any { ik ->
+                            isNearOcrOrderKeyMatch(ek, ik, existingIsOcr, incomingIsOcr)
+                        }
+                    }
+                }
+                if (matchedNearOcr != null) {
+                    duplicateMatchedTx = matchedNearOcr
+                    duplicateReasonLabel = "OCR长单号形近容错匹配(${resolvedOrderKey.takeLast(8)})"
+                    matchedRuleCode = "RULE_1_OCR_NEAR_ORDER_KEY"
+                    if (traceEnabled) {
+                        inspectedCandidatesSummary.add(formatCandidateBrief(matchedNearOcr))
+                    }
                 }
             }
         }
@@ -1256,7 +1337,7 @@ class CapturePipelineCoordinator internal constructor(
                 amountCents = parsedTx.amountCents,
                 occurredAtMillis = parsedTx.timestamp,
                 capturedAtMillis = capturedAtMillis,
-                toleranceMillis = 65_000L
+                toleranceMillis = STAGE2_LIVE_CASHIER_LATE_TOLERANCE_MS
             ).filterNot { DedicatedFundManager.isCompositeMedicalPersonalChild(it) }
             val combinedCandidates = (timeOrCapturedCandidates + sameDayAmountCandidates).distinctBy { it.id }
             if (traceEnabled && inspectedCandidatesSummary.isEmpty()) {
@@ -1265,7 +1346,9 @@ class CapturePipelineCoordinator internal constructor(
 
             // 2a. 跨端内嵌订单号匹配（如微信支付商品详情中包含京东/淘宝/美团订单编号）
             val matchedByEmbeddedOrderNo = combinedCandidates.firstOrNull { existing ->
-                hasCrossEmbeddedOrderNumber(existing, parsedTx, resolvedOrderKey, mergedText)
+                val exVisit = extractCashierVisitTag(existing.rawCapturedText)
+                val distinctVisit = incomingVisitTag.isNotBlank() && exVisit.isNotBlank() && incomingVisitTag != exVisit
+                !distinctVisit && hasCrossEmbeddedOrderNumber(existing, parsedTx, resolvedOrderKey, mergedText)
             }
             if (matchedByEmbeddedOrderNo != null) {
                 duplicateMatchedTx = matchedByEmbeddedOrderNo
@@ -1273,7 +1356,7 @@ class CapturePipelineCoordinator internal constructor(
                 matchedRuleCode = "RULE_2A_EMBEDDED_CROSS_ORDER_NO"
             }
 
-            // 2a-live. 二阶段通知/详情页回填无单号 `AI_LIVE_CASHIER` 记录（单向时序窗 -15s..180s 或跨端同单规则）
+            // 2a-live. 二阶段通知/详情页回填无单号 `AI_LIVE_CASHIER` 记录（允许二阶段事件相对收银台落在 [-10min, +15min] 或跨端同单规则）
             if (duplicateMatchedTx == null && !incomingIsLiveCashier) {
                 val rawLiveCandidates = combinedCandidates.filter { existing ->
                     isMatchingLiveCashierStage1Candidate(
@@ -1302,48 +1385,90 @@ class CapturePipelineCoordinator internal constructor(
                 }
             }
 
-            // 2b. (相同支付时间 OR 近距离登记时间) + 相同类型/币种/金额去重（若同渠道且双方均有不同交易单号，或属于两次独立收银台 Visit 会话，绝不误判为重复）
+            // 2b. 支付通道多源 10 分钟防重融合窗口（系统短信/iPhone转发短信 ↔ 银行App ↔ 微信/支付宝通知 ↔ 屏幕OCR/无障碍；严格保护不同同平台交易单号、不同卡尾号及不同收银台 visitTag）
             if (duplicateMatchedTx == null) {
                 var matchedByCapturedClock = false
-                fun isDistinctLiveCashierVisitPair(existing: TransactionEntity): Boolean {
-                    if (!incomingIsLiveCashier || !isUnnumberedLiveCashierOrigin(existing)) {
-                        return false
-                    }
-                    val existingVisitTag = extractCashierVisitTag(existing.rawCapturedText)
-                    if (incomingVisitTag.isNotBlank() && existingVisitTag.isNotBlank() && incomingVisitTag != existingVisitTag) {
-                        return true
-                    }
-                    return false
-                }
-
                 fun isSamePaymentOrCapturedEvent(existing: TransactionEntity): Boolean {
                     if (existing.type != parsedTx.type || existing.currency != parsedTx.currency) {
                         return false
                     }
-                    if (isDistinctLiveCashierVisitPair(existing)) {
+                    val existingVisitTag = extractCashierVisitTag(existing.rawCapturedText)
+                    if (incomingVisitTag.isNotBlank() && existingVisitTag.isNotBlank() && incomingVisitTag != existingVisitTag) {
                         return false
                     }
-                    // 非 AI_LIVE_CASHIER 的二阶段事件对无单号收银台记录统一由上方 2a-live 按单向窗口严格裁决，避免超窗误吞
-                    if (!incomingIsLiveCashier && isUnnumberedLiveCashierOrigin(existing)) {
+                    // 若新事件是全新发起的独立收银台完成页（携带明确 visitTag），绝不吞入此前已带单号或早于 15s 的旧交易
+                    if (incomingIsLiveCashier && incomingVisitTag.isNotBlank()) {
+                        val existingHasExplicitKey = existing.orderKey.isNotBlank() ||
+                            existing.transactionNo.isNotBlank() ||
+                            existing.merchantOrderNo.isNotBlank()
+                        if (existingHasExplicitKey || existing.timestamp < parsedTx.timestamp - 15_000L) {
+                            return false
+                        }
+                    }
+                    if (hasConflictingCardTailOrSpecificAccount(existing, parsedTx, mergedText)) {
+                        return false
+                    }
+                    if (hasConflictingPaymentWalletPlatform(existing, parsedTx, packageName, mergedText)) {
                         return false
                     }
                     val existingKey = existing.orderKey
                         .ifBlank { existing.transactionNo }
                         .ifBlank { existing.merchantOrderNo }
+                    val existingIsOcr = existing.captureSource == "AI_OCR" || existing.rawCapturedText.contains("[AI_OCR")
                     if (existingKey.isNotBlank() &&
                         resolvedOrderKey.isNotBlank() &&
                         existingKey != resolvedOrderKey &&
+                        !isNearOcrOrderKeyMatch(existingKey, resolvedOrderKey, existingIsOcr, incomingIsOcr) &&
                         !isCrossChannelSameOrderPair(existing, parsedTx, packageName, mergedText) &&
-                        !hasCrossEmbeddedOrderNumber(existing, parsedTx, resolvedOrderKey, mergedText)
+                        !hasCrossEmbeddedOrderNumber(existing, parsedTx, resolvedOrderKey, mergedText) &&
+                        !areCrossInstitutionCompatiblePaymentKeys(existing, existingKey, parsedTx, resolvedOrderKey, packageName, mergedText)
                     ) {
                         return false
                     }
-                    val isPaymentTimeMatch = abs(existing.timestamp - parsedTx.timestamp) <= 65_000L ||
+                    if (!areMerchantsCompatibleForPaymentDedup(existing, parsedTx, mergedText)) {
+                        return false
+                    }
+                    val existingExplicitTime = resolveExplicitTimePrecision(
+                        tx = existing,
+                        rawText = existing.rawCapturedText,
+                        captureSourceHint = existing.captureSource,
+                        refMillisHint = existing.capturedAtMillis
+                    )
+                    // 1) 若新旧记录均提取到明确文本交易时间，严格按交易时钟容差判定（双秒级 <= 65s，含分钟级 <= 90s），禁止把相隔数分钟的两笔真实消费/收款静默吞并
+                    if (existingExplicitTime.hasExplicitTime && incomingExplicitTime.hasExplicitTime) {
+                        return if (existingExplicitTime.hasSecondPrecision && incomingExplicitTime.hasSecondPrecision) {
+                            abs(existing.timestamp - parsedTx.timestamp) <= 65_000L
+                        } else {
+                            abs(existing.timestamp - parsedTx.timestamp) <= 90_000L ||
+                                (existing.timestamp / 60_000L == parsedTx.timestamp / 60_000L)
+                        }
+                    }
+                    // 2) 若双方均为同一应用发出的无显式时间通知（如连续收到两笔微信二维码收款通知），窗口收敛为 65s
+                    val existingIsNotification = existing.captureSource == "AI_NOTIFICATION" ||
+                        existing.rawCapturedText.contains("[AI_NOTIFICATION")
+                    val incomingIsNotification = captureSource == "AI_NOTIFICATION" ||
+                        mergedText.contains("[AI_NOTIFICATION")
+                    val existingPkg = CAPTURED_PACKAGE_TAG_REGEX.find(existing.rawCapturedText)
+                        ?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    val incomingPkg = packageName.trim().ifBlank {
+                        CAPTURED_PACKAGE_TAG_REGEX.find(mergedText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    }
+                    if (!existingExplicitTime.hasExplicitTime &&
+                        !incomingExplicitTime.hasExplicitTime &&
+                        existingIsNotification &&
+                        incomingIsNotification &&
+                        existingPkg.isNotBlank() &&
+                        existingPkg == incomingPkg
+                    ) {
+                        return abs(existing.timestamp - parsedTx.timestamp) <= 65_000L
+                    }
+                    // 3) 跨应用/跨通道且至少一方缺失显式文本时间时，启用 10 分钟支付通道融合窗口
+                    val isPaymentTimeMatch = abs(existing.timestamp - parsedTx.timestamp) <= PAYMENT_CHANNEL_DEDUP_WINDOW_MS ||
                         (existing.timestamp / 60_000L == parsedTx.timestamp / 60_000L)
                     val isCapturedTimeMatch = existing.capturedAtMillis > 0L &&
                         capturedAtMillis > 0L &&
-                        abs(existing.timestamp - parsedTx.timestamp) <= 15 * 60_000L && (
-                            abs(existing.capturedAtMillis - capturedAtMillis) <= 65_000L ||
+                        abs(existing.timestamp - parsedTx.timestamp) <= STAGE2_LIVE_CASHIER_LATE_TOLERANCE_MS && (
+                            abs(existing.capturedAtMillis - capturedAtMillis) <= PAYMENT_CHANNEL_DEDUP_WINDOW_MS ||
                                 (existing.capturedAtMillis / 60_000L == capturedAtMillis / 60_000L)
                             )
                     if (!isPaymentTimeMatch && isCapturedTimeMatch) {
@@ -1372,14 +1497,12 @@ class CapturePipelineCoordinator internal constructor(
                 }
             }
 
-            // 2c. 跨应用同笔购物识别（如拼多多/京东/淘宝订单详情页 ↔ 支付宝/微信账单详情页扫了同一件商品）
+            // 2c. 跨应用同笔购物识别（如拼多多/京东/淘宝/美团/饿了么/小程序订单页 ↔ 支付宝/微信/银行扣款记录）
             if (duplicateMatchedTx == null) {
                 val crossChannelCandidates = sameDayAmountCandidates.filter { existing ->
-                    if (!incomingIsLiveCashier && isUnnumberedLiveCashierOrigin(existing)) {
+                    val existingVisitTag = extractCashierVisitTag(existing.rawCapturedText)
+                    if (incomingVisitTag.isNotBlank() && existingVisitTag.isNotBlank() && incomingVisitTag != existingVisitTag) {
                         false
-                    } else if (incomingIsLiveCashier && isUnnumberedLiveCashierOrigin(existing)) {
-                        val existingVisitTag = extractCashierVisitTag(existing.rawCapturedText)
-                        !(incomingVisitTag.isNotBlank() && existingVisitTag.isNotBlank() && incomingVisitTag != existingVisitTag)
                     } else {
                         isCrossChannelSameOrderPair(
                             txA = existing,
@@ -2044,8 +2167,8 @@ class CapturePipelineCoordinator internal constructor(
         }
 
         // 若双方均显式携带 4 位银行卡尾号且不相同，拒绝跨通道误合
-        val tailA = extractExplicitCardTail4(txA.paymentMethodRaw)
-        val tailB = extractExplicitCardTail4(txB.paymentMethodRaw)
+        val tailA = extractExplicitCardTail4("${txA.paymentMethodRaw} | $aRaw")
+        val tailB = extractExplicitCardTail4("${txB.paymentMethodRaw} | $bRaw")
         if (tailA.isNotBlank() && tailB.isNotBlank() && tailA != tailB) {
             return false
         }
@@ -2135,6 +2258,9 @@ class CapturePipelineCoordinator internal constructor(
             combined.contains("com.taobao.taobao") ||
             combined.contains("com.tmall.wireless") ||
             combined.contains("com.ss.android.ugc.aweme") ||
+            combined.contains("com.sankuai.meituan") ||
+            combined.contains("com.sankuai.meituan.takeoutnew") ||
+            combined.contains("me.ele") ||
             combined.contains("com.achievo.vipshop") ||
             combined.contains("com.xingin.xhs")
         ) {
@@ -2190,7 +2316,8 @@ class CapturePipelineCoordinator internal constructor(
             text.contains("jingdong") || text.contains("京东") || text.contains("白条") -> "JD"
             text.contains("taobao") || text.contains("tmall") || text.contains("淘宝") || text.contains("天猫") -> "TAOBAO"
             text.contains("aweme") || text.contains("抖音") -> "DOUYIN"
-            text.contains("meituan") || text.contains("美团") -> "MEITUAN"
+            text.contains("meituan") || text.contains("美团") || text.contains("三快在线") -> "MEITUAN"
+            text.contains("me.ele") || text.contains("饿了么") || text.contains("拉扎斯") -> "ELEME"
             else -> ""
         }
     }
@@ -2220,6 +2347,44 @@ class CapturePipelineCoordinator internal constructor(
         return if (visitId.isNotEmpty()) "$pkg#v$visitId" else ""
     }
 
+    private data class ExplicitTimePrecision(
+        val hasExplicitTime: Boolean,
+        val hasSecondPrecision: Boolean
+    )
+
+    private fun resolveExplicitTimePrecision(
+        tx: TransactionEntity,
+        rawText: String,
+        captureSourceHint: String,
+        refMillisHint: Long
+    ): ExplicitTimePrecision {
+        val effectiveSrc = captureSourceHint.ifBlank { tx.captureSource }
+        val isUncalibratedLiveCashier = effectiveSrc == "AI_LIVE_CASHIER" || isUnnumberedLiveCashierOrigin(tx)
+        if (isUncalibratedLiveCashier || isDateOnlyFallbackTimestamp(tx.timestamp)) {
+            return ExplicitTimePrecision(hasExplicitTime = false, hasSecondPrecision = false)
+        }
+        val refMs = refMillisHint.takeIf { it > 0L }
+            ?: tx.capturedAtMillis.takeIf { it > 0L }
+            ?: tx.timestamp
+        if (AiAccountingEngine.hasExplicitOccurredTime(rawText, refMs)) {
+            return ExplicitTimePrecision(
+                hasExplicitTime = true,
+                hasSecondPrecision = hasExplicitSecondTimeInText(rawText)
+            )
+        }
+        if (effectiveSrc == "AI_FUSED" &&
+            tx.timestamp % 1_000L == 0L &&
+            tx.capturedAtMillis > 0L &&
+            tx.timestamp != tx.capturedAtMillis
+        ) {
+            return ExplicitTimePrecision(
+                hasExplicitTime = true,
+                hasSecondPrecision = tx.timestamp % 60_000L != 0L
+            )
+        }
+        return ExplicitTimePrecision(hasExplicitTime = false, hasSecondPrecision = false)
+    }
+
     private fun hasExplicitSecondTimeInText(rawText: String): Boolean =
         EXPLICIT_SECOND_TIME_REGEX.containsMatchIn(rawText)
 
@@ -2231,8 +2396,8 @@ class CapturePipelineCoordinator internal constructor(
     /**
      * 判断数据库内尚未绑定单号的 `AI_LIVE_CASHIER` 记录是否属于当前二阶段通知/账单详情/电商订单详情的候选：
      * - 金额、币种、收支类型一致；
-     * - 满足单向合理时序窗（`existing.timestamp - incoming.timestamp in -15_000L..180_000L`，兼容收银台在支付完成后数秒至 3 分钟内展示或轻微时钟偏差）或跨端同单配对规则；
-     * - 银行卡尾号与具体商户无硬冲突。
+     * - 允许二阶段事件相对收银台落在 `[-10min, +15min]`（`incoming.timestamp - existing.timestamp in -600_000L..900_000L`）或满足跨端同单配对规则；
+     * - 银行卡尾号、收单钱包无硬冲突，且商户（含 `incomingRawText` 出现收银台商户简称）兼容。
      */
     private fun isMatchingLiveCashierStage1Candidate(
         existing: TransactionEntity,
@@ -2248,9 +2413,8 @@ class CapturePipelineCoordinator internal constructor(
             return false
         }
 
-        val timeDeltaMs = existing.timestamp - incoming.timestamp
-        val negativeToleranceMs = if (existing.timestamp % 60_000L == 0L) -65_000L else -15_000L
-        val inDirectionalWindow = timeDeltaMs in negativeToleranceMs..180_000L
+        val relativeToCashierMs = incoming.timestamp - existing.timestamp
+        val inDirectionalWindow = relativeToCashierMs in -STAGE2_LIVE_CASHIER_EARLY_TOLERANCE_MS..STAGE2_LIVE_CASHIER_LATE_TOLERANCE_MS
         val isCrossChannelPair = isCrossChannelSameOrderPair(
             txA = existing,
             txB = incoming,
@@ -2261,34 +2425,18 @@ class CapturePipelineCoordinator internal constructor(
             return false
         }
 
-        // 若双方均显式携带了 4 位银行卡尾号且不相同，拒绝串单
-        val existingTail4 = extractExplicitCardTail4(existing.paymentMethodRaw)
-        val incomingTail4 = extractExplicitCardTail4(incoming.paymentMethodRaw)
-        if (existingTail4.isNotBlank() && incomingTail4.isNotBlank() && existingTail4 != incomingTail4) {
+        if (hasConflictingCardTailOrSpecificAccount(existing, incoming, incomingRawText)) {
+            return false
+        }
+        if (hasConflictingPaymentWalletPlatform(existing, incoming, incomingPackage, incomingRawText)) {
             return false
         }
 
-        if (isCrossChannelPair || incoming.captureSource == "AI_NOTIFICATION") {
+        if (isCrossChannelPair) {
             return true
         }
 
-        val genericOrPlatformMerchants = setOf(
-            "日常商户", "收款入账", "商户退款", "个人账户间流转", "消费", "支出",
-            "拼多多", "拼多多平台商户", "上海寻梦信息技术有限公司",
-            "京东", "京东商城平台商户", "江苏京东信息技术有限公司", "北京京东世纪贸易有限公司", "网银在线",
-            "淘宝", "天猫", "支付宝(中国)网络技术有限公司",
-            "抖音商城", "抖音生活服务", "抖音支付", "武汉合众易宝科技有限公司", "合众易宝",
-            "美团", "美团平台商户", "北京三快在线科技有限公司", "饿了么", "支付宝", "微信", "微信支付", "财付通"
-        )
-        val exMerchant = existing.merchant.trim()
-        val inMerchant = incoming.merchant.trim()
-        val exGeneric = exMerchant.isBlank() || exMerchant in genericOrPlatformMerchants || exMerchant.endsWith("平台商户")
-        val inGeneric = inMerchant.isBlank() || inMerchant in genericOrPlatformMerchants || inMerchant.endsWith("平台商户")
-        if (exGeneric || inGeneric) {
-            return true
-        }
-        return exMerchant.contains(inMerchant, ignoreCase = true) ||
-            inMerchant.contains(exMerchant, ignoreCase = true)
+        return areMerchantsCompatibleForPaymentDedup(existing, incoming, incomingRawText)
     }
 
     /**
@@ -2309,6 +2457,9 @@ class CapturePipelineCoordinator internal constructor(
         val existingIsEcommerce = isEcommerceOrderRecord(existing, "", existing.rawCapturedText)
         val incomingIsEcommerce = isEcommerceOrderRecord(incoming, "", incoming.rawCapturedText)
 
+        val existingIsOcrRecord = existing.captureSource == "AI_OCR" || existing.rawCapturedText.contains("[AI_OCR")
+        val incomingIsOcrRecord = incoming.captureSource == "AI_OCR" || incoming.rawCapturedText.contains("[AI_OCR")
+
         var updatedOrderKey = existing.orderKey
         var updatedTxNo = existing.transactionNo
         var updatedMerchantOrderNo = existing.merchantOrderNo
@@ -2316,6 +2467,17 @@ class CapturePipelineCoordinator internal constructor(
         if (existing.orderKey.isBlank() && resolvedOrderKey.isNotBlank()) {
             updatedOrderKey = resolvedOrderKey
             enrichedFields.add("订单号(${resolvedOrderKey.takeLast(6)})")
+        } else if (existingIsOcrRecord &&
+            !incomingIsOcrRecord &&
+            resolvedOrderKey.length >= 14 &&
+            resolvedOrderKey != existing.orderKey &&
+            isNearOcrOrderKeyMatch(existing.orderKey, resolvedOrderKey, true, false)
+        ) {
+            updatedOrderKey = resolvedOrderKey
+            if (updatedTxNo == existing.orderKey || updatedTxNo.isBlank()) {
+                updatedTxNo = incoming.transactionNo.ifBlank { resolvedOrderKey }
+            }
+            enrichedFields.add("校准单号(${resolvedOrderKey.takeLast(6)})")
         } else if (!existingIsEcommerce && incomingIsEcommerce && resolvedOrderKey.isNotBlank() && resolvedOrderKey != existing.orderKey) {
             // 原账单是支付宝/微信，新扫的是电商订单：将 orderKey 设为电商订单号，同时将原支付宝/微信单号保留在 transactionNo
             if (updatedTxNo.isBlank()) updatedTxNo = existing.orderKey
@@ -2350,6 +2512,7 @@ class CapturePipelineCoordinator internal constructor(
         var updatedPayMethod = existing.paymentMethodRaw
         var updatedSourceWalletId = existing.sourceWalletId
         var updatedTargetWalletId = existing.targetWalletId
+        var updatedRelatedTxId = existing.relatedTransactionId
         if (incoming.paymentMethodRaw.isNotBlank() &&
             (existing.paymentMethodRaw.isBlank() ||
                 (existingPayIsGeneric && incomingPayIsSpecific) ||
@@ -2362,31 +2525,47 @@ class CapturePipelineCoordinator internal constructor(
             if (incoming.sourceWalletId != null) updatedSourceWalletId = incoming.sourceWalletId
             if (incoming.targetWalletId != null) updatedTargetWalletId = incoming.targetWalletId
             enrichedFields.add("扣款账户(${incoming.paymentMethodRaw.take(12)})")
+        } else {
+            if (updatedSourceWalletId == null && incoming.sourceWalletId != null && existing.paymentMethodRaw != "医保支付") {
+                updatedSourceWalletId = incoming.sourceWalletId
+                enrichedFields.add("关联账户")
+            }
+            if (updatedTargetWalletId == null && incoming.targetWalletId != null) {
+                updatedTargetWalletId = incoming.targetWalletId
+                enrichedFields.add("入账账户")
+            }
+        }
+        if (existing.type == TransactionType.REFUND_OFFSET &&
+            updatedRelatedTxId == null &&
+            incoming.relatedTransactionId != null
+        ) {
+            updatedRelatedTxId = incoming.relatedTransactionId
+            enrichedFields.add("关联原消费(#${incoming.relatedTransactionId})")
         }
 
-        val genericMerchants = setOf(
-            "日常商户", "收款入账", "商户退款", "个人账户间流转", "消费", "支出",
-            "拼多多", "拼多多平台商户", "上海寻梦信息技术有限公司",
-            "京东", "京东商城平台商户", "江苏京东信息技术有限公司", "北京京东世纪贸易有限公司", "网银在线",
-            "淘宝", "天猫", "支付宝(中国)网络技术有限公司",
-            "抖音商城", "抖音生活服务", "抖音支付", "武汉合众易宝科技有限公司", "合众易宝",
-            "美团", "美团平台商户", "北京三快在线科技有限公司", "支付宝", "财付通"
-        )
-        val existingIsGeneric = existing.merchant.isBlank() ||
-            existing.merchant in genericMerchants ||
-            existing.merchant.endsWith("平台商户") ||
-            existing.merchant.contains("京东信息技术") ||
-            existing.merchant.contains("寻梦信息技术") ||
-            (incomingIsEcommerce && !existingIsEcommerce && existing.merchant.endsWith("有限公司"))
-        val incomingIsSpecific = incoming.merchant.isNotBlank() &&
-            incoming.merchant !in genericMerchants &&
-            !incoming.merchant.endsWith("平台商户") &&
-            !incoming.merchant.contains("京东信息技术") &&
-            !incoming.merchant.contains("寻梦信息技术")
+        fun merchantSpecificityTier(raw: String, isCounterpartEcommerce: Boolean): Int {
+            val m = raw.trim()
+            if (m.isEmpty() || m in BARE_PLACEHOLDER_MERCHANTS) return 0
+            if (m in GENERIC_OR_PLATFORM_MERCHANTS ||
+                m.startsWith("商户_") ||
+                m.startsWith("特约商户") ||
+                m.endsWith("平台商户") ||
+                m.contains("京东信息技术") ||
+                m.contains("寻梦信息技术") ||
+                (isCounterpartEcommerce && m.endsWith("有限公司"))
+            ) {
+                return 1
+            }
+            return 2
+        }
+        val existingMerchantTier = merchantSpecificityTier(existing.merchant, incomingIsEcommerce && !existingIsEcommerce)
+        val incomingMerchantTier = merchantSpecificityTier(incoming.merchant, existingIsEcommerce && !incomingIsEcommerce)
         var updatedMerchant = existing.merchant
         var updatedCategory = existing.category
-        if (incomingIsSpecific && (existingIsGeneric ||
-                (incoming.merchant.length > existing.merchant.length && incoming.merchant.contains(existing.merchant)))
+        if (incomingMerchantTier > existingMerchantTier ||
+            (incomingMerchantTier >= 2 &&
+                incoming.merchant.length > existing.merchant.length &&
+                incoming.merchant.contains(existing.merchant))
         ) {
             updatedMerchant = incoming.merchant
             if (!CategoryCatalog.isPendingTriage(incoming.category) &&
@@ -2505,22 +2684,24 @@ class CapturePipelineCoordinator internal constructor(
             }
         }
 
-        // 用融合后的最终商户名 + 商品备注重新校准一次分类（例如破窗器 -> 日用）
-        val (reclassifiedCat, reclassifiedConf) = com.moji.ai.ai.WeightedCategoryClassifier.classifyExpense(
-            rawText = "$updatedMerchant $updatedNote",
-            merchant = updatedMerchant
-        )
-        if (reclassifiedConf >= 0.85f &&
-            reclassifiedCat != "餐饮" &&
-            !CategoryCatalog.isPendingTriage(reclassifiedCat) &&
-            (updatedCategory.startsWith("购物-") ||
-                updatedCategory == "餐饮" ||
-                CategoryCatalog.isPendingTriage(updatedCategory))
-        ) {
-            if (CategoryCatalog.isPendingTriage(updatedCategory) && enrichedFields.none { it.startsWith("分类(") }) {
-                enrichedFields.add("分类($reclassifiedCat)")
+        // 用融合后的最终商户名 + 商品备注重新校准一次支出/退款分类（例如破窗器 -> 日用；严格隔离 INCOME 避免将收入分类改写为支出分类）
+        if (existing.type == TransactionType.EXPENSE || existing.type == TransactionType.REFUND_OFFSET) {
+            val (reclassifiedCat, reclassifiedConf) = com.moji.ai.ai.WeightedCategoryClassifier.classifyExpense(
+                rawText = "$updatedMerchant $updatedNote",
+                merchant = updatedMerchant
+            )
+            if (reclassifiedConf >= 0.85f &&
+                reclassifiedCat != "餐饮" &&
+                !CategoryCatalog.isPendingTriage(reclassifiedCat) &&
+                (updatedCategory.startsWith("购物-") ||
+                    updatedCategory == "餐饮" ||
+                    CategoryCatalog.isPendingTriage(updatedCategory))
+            ) {
+                if (CategoryCatalog.isPendingTriage(updatedCategory) && enrichedFields.none { it.startsWith("分类(") }) {
+                    enrichedFields.add("分类($reclassifiedCat)")
+                }
+                updatedCategory = reclassifiedCat
             }
-            updatedCategory = reclassifiedCat
         }
 
         var updatedQty = existing.itemQuantity
@@ -2584,6 +2765,7 @@ class CapturePipelineCoordinator internal constructor(
             tags = updatedTags,
             sourceWalletId = updatedSourceWalletId,
             targetWalletId = updatedTargetWalletId,
+            relatedTransactionId = updatedRelatedTxId,
             itemQuantity = updatedQty,
             quantityDesc = updatedQtyDesc,
             discountCents = updatedDiscount,
@@ -3007,21 +3189,335 @@ class CapturePipelineCoordinator internal constructor(
     }
 
     companion object {
+        const val PAYMENT_CHANNEL_DEDUP_WINDOW_MS = 10 * 60_000L
+        const val STAGE2_LIVE_CASHIER_EARLY_TOLERANCE_MS = 10 * 60_000L
+        const val STAGE2_LIVE_CASHIER_LATE_TOLERANCE_MS = 15 * 60_000L
+
         private val CASHIER_VISIT_TAG_REGEX = Regex(
             """\[AI_[A-Z0-9_]+\s*\|\s*([^|\]]+?)\s*\|\s*visit=(\d+)(?:\s*\|[^\]]*)?\]:"""
         )
         private val CAPTURED_ACTIVITY_TAG_REGEX = Regex(
             """\[AI_[A-Z0-9_]+\s*\|[^\]]*\bact=([^|\]]+?)(?:\s*\|[^\]]*)?\]:"""
         )
+        private val CAPTURED_PACKAGE_TAG_REGEX = Regex(
+            """\[AI_[A-Z0-9_]+\s*\|\s*([^|\]]+?)(?:\s*\|[^\]]*)?\]:"""
+        )
         private val WECHAT_OFFICIAL_BILL_TX_NO_REGEX = Regex(
             """^(?:42000\d{18,28}|1000\d{20,32})$"""
+        )
+        private val ALIPAY_OFFICIAL_BILL_TX_NO_REGEX = Regex(
+            """^202\d{21,30}$"""
         )
         private val EXPLICIT_SECOND_TIME_REGEX = Regex(
             """\b\d{1,2}:\d{2}:\d{2}\b|\d{1,2}时\d{1,2}分\d{1,2}秒"""
         )
         private val EXPLICIT_CARD_TAIL4_REGEX = Regex(
-            """[(（]\s*(\d{4})\s*[)）]|(?:尾号|储蓄卡|借记卡|信用卡)\s*(\d{4})(?!\d)"""
+            """[(（]\s*(?:[^\d)）]{0,12}\s*)?(\d{4})\s*[)）]|(?:尾号|后4位|后四位|个人消费卡|储蓄卡|借记卡|信用卡)\s*[:：]?\s*(\d{4})(?!\d)"""
         )
+
+        private val BARE_PLACEHOLDER_MERCHANTS = setOf(
+            "日常商户", "收款入账", "商户退款", "个人账户间流转", "消费", "支出", "收入",
+            "支付宝", "微信", "微信支付", "财付通", "云闪付"
+        )
+
+        private val GENERIC_OR_PLATFORM_MERCHANTS = setOf(
+            "日常商户", "收款入账", "商户退款", "个人账户间流转", "消费", "支出", "收入",
+            "网联入账", "银联入账", "转账",
+            "拼多多", "拼多多平台商户", "上海寻梦信息技术有限公司",
+            "京东", "京东商城平台商户", "江苏京东信息技术有限公司", "北京京东世纪贸易有限公司", "网银在线",
+            "淘宝", "天猫", "支付宝(中国)网络技术有限公司",
+            "抖音商城", "抖音生活服务", "抖音支付", "武汉合众易宝科技有限公司", "合众易宝",
+            "美团", "美团外卖", "美团平台商户", "北京三快在线科技有限公司",
+            "饿了么", "饿了么平台商户", "上海拉扎斯信息科技有限公司",
+            "支付宝", "微信", "微信支付", "财付通", "云闪付",
+            "招商银行", "掌上生活", "工商银行", "建设银行", "农业银行", "中国银行", "交通银行", "邮储银行",
+            "平安银行", "浦发银行", "中信银行", "兴业银行", "民生银行", "光大银行", "广发银行"
+        )
+
+        internal fun normalizeOcrConfusableChars(raw: String): String {
+            val sb = StringBuilder(raw.length)
+            for (ch in raw.trim().uppercase(Locale.ROOT)) {
+                val mapped = when (ch) {
+                    'O', 'Q', 'D' -> '0'
+                    'I', 'L', '|' -> '1'
+                    'Z' -> '2'
+                    'S' -> '5'
+                    'G' -> '6'
+                    'B' -> '8'
+                    else -> ch
+                }
+                sb.append(mapped)
+            }
+            return sb.toString()
+        }
+
+        internal fun levenshteinDistanceBounded(a: String, b: String, maxDistance: Int): Int {
+            if (a == b) return 0
+            val lenA = a.length
+            val lenB = b.length
+            if (abs(lenA - lenB) > maxDistance) return maxDistance + 1
+            var prev = IntArray(lenB + 1) { it }
+            var curr = IntArray(lenB + 1)
+            for (i in 1..lenA) {
+                curr[0] = i
+                var minInRow = curr[0]
+                val ca = a[i - 1]
+                for (j in 1..lenB) {
+                    val cost = if (ca == b[j - 1]) 0 else 1
+                    val v = minOf(
+                        minOf(curr[j - 1] + 1, prev[j] + 1),
+                        prev[j - 1] + cost
+                    )
+                    curr[j] = v
+                    if (v < minInRow) minInRow = v
+                }
+                if (minInRow > maxDistance) return maxDistance + 1
+                val tmp = prev
+                prev = curr
+                curr = tmp
+            }
+            return prev[lenB]
+        }
+
+        internal fun isNearOcrOrderKeyMatch(
+            keyA: String,
+            keyB: String,
+            aIsOcr: Boolean,
+            bIsOcr: Boolean
+        ): Boolean {
+            if (!aIsOcr && !bIsOcr) return false
+            val cleanA = keyA.trim()
+            val cleanB = keyB.trim()
+            if (cleanA.length < 14 || cleanB.length < 14) return false
+            if (abs(cleanA.length - cleanB.length) > 2) return false
+            if (cleanA.equals(cleanB, ignoreCase = true)) return true
+
+            val bothPureDigits = cleanA.all { it.isDigit() } && cleanB.all { it.isDigit() }
+            // 等长合法全数字单号且不相等（如 ...0001 vs ...0003、...8301 vs ...8351、单号内时间戳差 1 位），严禁通过编辑距离吞并
+            if (bothPureDigits && cleanA.length == cleanB.length) {
+                return false
+            }
+            // 等长但仅在纯数字位上存在差异（如带固定前缀的商户单号 XP202612020001 vs XP202612020003），同样禁止吞并
+            if (cleanA.length == cleanB.length) {
+                var diffCount = 0
+                var allDiffsArePureDigits = true
+                for (i in cleanA.indices) {
+                    val ca = cleanA[i]
+                    val cb = cleanB[i]
+                    if (!ca.equals(cb, ignoreCase = true)) {
+                        diffCount++
+                        if (!ca.isDigit() || !cb.isDigit()) {
+                            allDiffsArePureDigits = false
+                        }
+                    }
+                }
+                if (diffCount > 0 && allDiffsArePureDigits) {
+                    return false
+                }
+            }
+
+            val normA = normalizeOcrConfusableChars(cleanA)
+            val normB = normalizeOcrConfusableChars(cleanB)
+            if (normA == normB) return true
+            val dist = levenshteinDistanceBounded(normA, normB, maxDistance = 2)
+            if (dist > 2) return false
+            // 若双方皆为纯数字且长度相差 1~2 位（OCR 漏扫或多扫 1~2 位数字），要求纯插入/缺失匹配，禁止同时替换不同尾号
+            if (bothPureDigits) {
+                val lenDiff = abs(normA.length - normB.length)
+                return lenDiff in 1..2 && dist == lenDiff
+            }
+            return true
+        }
+
+        internal fun extractCoreMerchantBrand(rawMerchant: String): String {
+            return rawMerchant.trim()
+                .removePrefix("财付通-")
+                .removePrefix("微信支付-")
+                .removePrefix("支付宝-")
+                .removePrefix("快捷支付-")
+                .removePrefix("快捷支付—")
+                .removePrefix("快捷消费-")
+                .removePrefix("银联消费-")
+                .removePrefix("银联-")
+                .removePrefix("POS消费-")
+                .removePrefix("消费-")
+                .removePrefix("退货-")
+                .removePrefix("商户_")
+                .replace(Regex("""[(（][^()（）]{1,24}[)）]$"""), "")
+                .trim()
+        }
+
+        internal fun areMerchantsCompatibleForPaymentDedup(
+            existing: TransactionEntity,
+            incoming: TransactionEntity,
+            incomingRawText: String
+        ): Boolean {
+            val exMerchant = existing.merchant.trim()
+            val inMerchant = incoming.merchant.trim()
+            fun isGenericOrLegalEntity(m: String): Boolean {
+                if (m.isBlank() || m in GENERIC_OR_PLATFORM_MERCHANTS) return true
+                if (m.endsWith("平台商户") ||
+                    m.startsWith("商户_") ||
+                    m.startsWith("特约商户") ||
+                    m.endsWith("有限公司") ||
+                    m.endsWith("有限责任公司")
+                ) {
+                    return true
+                }
+                return false
+            }
+            if (isGenericOrLegalEntity(exMerchant) || isGenericOrLegalEntity(inMerchant)) {
+                return true
+            }
+            if (exMerchant.contains(inMerchant, ignoreCase = true) ||
+                inMerchant.contains(exMerchant, ignoreCase = true)
+            ) {
+                return true
+            }
+            val exCore = extractCoreMerchantBrand(exMerchant)
+            val inCore = extractCoreMerchantBrand(inMerchant)
+            if (exCore.length >= 2 && inCore.length >= 2 && (
+                    exCore.contains(inCore, ignoreCase = true) ||
+                        inCore.contains(exCore, ignoreCase = true)
+                    )
+            ) {
+                return true
+            }
+            if (exMerchant.length >= 2 && incomingRawText.contains(exMerchant, ignoreCase = true)) {
+                return true
+            }
+            if (exCore.length >= 2 && exCore !in GENERIC_OR_PLATFORM_MERCHANTS && incomingRawText.contains(exCore, ignoreCase = true)) {
+                return true
+            }
+            if (inMerchant.length >= 2 && existing.rawCapturedText.contains(inMerchant, ignoreCase = true)) {
+                return true
+            }
+            if (inCore.length >= 2 && inCore !in GENERIC_OR_PLATFORM_MERCHANTS && existing.rawCapturedText.contains(inCore, ignoreCase = true)) {
+                return true
+            }
+            return false
+        }
+
+        private fun hasConflictingCardTailOrSpecificAccount(
+            existing: TransactionEntity,
+            incoming: TransactionEntity,
+            incomingRawText: String
+        ): Boolean {
+            val tailA = EXPLICIT_CARD_TAIL4_REGEX.find("${existing.paymentMethodRaw} | ${existing.rawCapturedText}")
+                ?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+                ?.takeUnless { it.startsWith("202") }
+                .orEmpty()
+            val tailB = EXPLICIT_CARD_TAIL4_REGEX.find("${incoming.paymentMethodRaw} | $incomingRawText")
+                ?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+                ?.takeUnless { it.startsWith("202") }
+                .orEmpty()
+            if (tailA.isNotBlank() && tailB.isNotBlank() && tailA != tailB) {
+                return true
+            }
+            fun specificNonBankWalletFamily(pm: String): String {
+                val s = pm.trim()
+                return when {
+                    s.contains("花呗") -> "HUABEI"
+                    s.contains("白条") -> "BAITIAO"
+                    s.contains("余额宝") -> "YUEBAO"
+                    s == "零钱" || s == "零钱通" || s == "微信零钱" -> "WECHAT_BALANCE"
+                    else -> ""
+                }
+            }
+            val famA = specificNonBankWalletFamily(existing.paymentMethodRaw)
+            val famB = specificNonBankWalletFamily(incoming.paymentMethodRaw)
+            if (famA.isNotBlank() && famB.isNotBlank() && famA != famB) {
+                return true
+            }
+            if ((famA.isNotBlank() && tailB.isNotBlank()) || (famB.isNotBlank() && tailA.isNotBlank())) {
+                return true
+            }
+            return false
+        }
+
+        private fun detectPaymentWalletPlatform(tx: TransactionEntity, pkg: String, rawText: String): String {
+            val capturedPkg = pkg.ifBlank {
+                CAPTURED_PACKAGE_TAG_REGEX.find(rawText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            if (capturedPkg == "com.tencent.mm") return "WECHAT"
+            if (capturedPkg == "com.eg.android.AlipayGphone") return "ALIPAY"
+            val combined = "${tx.merchant} | ${tx.paymentMethodRaw} | $rawText"
+            val mentionsWechat = combined.contains("财付通") || combined.contains("微信支付") || combined.contains("微信零钱")
+            val mentionsAlipay = combined.contains("支付宝") || combined.contains("花呗") || combined.contains("余额宝")
+            return when {
+                mentionsWechat && !mentionsAlipay -> "WECHAT"
+                mentionsAlipay && !mentionsWechat -> "ALIPAY"
+                else -> ""
+            }
+        }
+
+        private fun hasConflictingPaymentWalletPlatform(
+            existing: TransactionEntity,
+            incoming: TransactionEntity,
+            incomingPkg: String,
+            incomingRawText: String
+        ): Boolean {
+            val platA = detectPaymentWalletPlatform(existing, "", existing.rawCapturedText)
+            val platB = detectPaymentWalletPlatform(incoming, incomingPkg, incomingRawText)
+            return platA.isNotBlank() && platB.isNotBlank() && platA != platB
+        }
+
+        private fun detectOrderKeyIssuer(
+            tx: TransactionEntity,
+            key: String,
+            pkg: String,
+            rawText: String
+        ): String {
+            if (key.matches(WECHAT_OFFICIAL_BILL_TX_NO_REGEX)) return "WECHAT_PAY"
+            if (key.matches(ALIPAY_OFFICIAL_BILL_TX_NO_REGEX)) return "ALIPAY"
+            val capturedPkg = pkg.ifBlank {
+                CAPTURED_PACKAGE_TAG_REGEX.find(rawText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            return when {
+                capturedPkg == "com.tencent.mm" -> "WECHAT_PAY"
+                capturedPkg == "com.eg.android.AlipayGphone" -> "ALIPAY"
+                capturedPkg == "com.unionpay" -> "UNIONPAY"
+                capturedPkg == "com.android.mms" ||
+                    capturedPkg.contains("cmb") ||
+                    capturedPkg.contains("icbc") ||
+                    capturedPkg.contains("chinamworld") ||
+                    capturedPkg.contains("ccb") ||
+                    capturedPkg.contains("abchina") ||
+                    capturedPkg.contains("bankcomm") ||
+                    capturedPkg.contains("psbc") ||
+                    capturedPkg.contains("pingan") ||
+                    capturedPkg.contains("spdb") ||
+                    capturedPkg.contains("citic") -> "BANK:$capturedPkg"
+                tx.paymentMethodRaw.contains("银行") -> "BANK"
+                else -> "OTHER:$capturedPkg"
+            }
+        }
+
+        private fun areCrossInstitutionCompatiblePaymentKeys(
+            existing: TransactionEntity,
+            existingKey: String,
+            incoming: TransactionEntity,
+            incomingKey: String,
+            incomingPkg: String,
+            incomingRawText: String
+        ): Boolean {
+            val issuerA = detectOrderKeyIssuer(existing, existingKey, "", existing.rawCapturedText)
+            val issuerB = detectOrderKeyIssuer(incoming, incomingKey, incomingPkg, incomingRawText)
+            if (issuerA == issuerB) return false
+            val aIsWallet = issuerA == "WECHAT_PAY" || issuerA == "ALIPAY"
+            val bIsWallet = issuerB == "WECHAT_PAY" || issuerB == "ALIPAY"
+            val aIsClearingOrBank = issuerA == "UNIONPAY" || issuerA.startsWith("BANK")
+            val bIsClearingOrBank = issuerB == "UNIONPAY" || issuerB.startsWith("BANK")
+            if ((aIsWallet && bIsClearingOrBank) || (bIsWallet && aIsClearingOrBank)) {
+                return true
+            }
+            if ((issuerA == "UNIONPAY" && issuerB.startsWith("BANK")) ||
+                (issuerB == "UNIONPAY" && issuerA.startsWith("BANK"))
+            ) {
+                return true
+            }
+            return false
+        }
 
         private fun buildTaggedCaptureLine(
             captureSource: String,
