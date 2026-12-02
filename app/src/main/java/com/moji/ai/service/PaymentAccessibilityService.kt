@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.KeyguardManager
 import android.content.ComponentName
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -34,20 +36,106 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
+internal data class PersistedCashierCompletionState(
+    val visitSequence: Long = 0L,
+    val activeVisitId: Long = 0L,
+    val activePackage: String = "",
+    val completedActivity: String = "",
+    val hasDispatchedInCurrentVisit: Boolean = false,
+    val paidCents: Long = 0L,
+    val discountCents: Long = 0L,
+    val hasExplicitOrderNo: Boolean = false,
+    val merchantHint: String = "",
+    val dispatchedAtMillis: Long = 0L
+)
+
+internal interface CashierSessionPersistence {
+    fun load(): PersistedCashierCompletionState?
+    fun save(state: PersistedCashierCompletionState)
+    fun clearActiveSession(keepVisitSequence: Long)
+}
+
+internal class SharedPrefsCashierSessionPersistence(
+    private val prefs: SharedPreferences
+) : CashierSessionPersistence {
+    companion object {
+        const val PREFS_NAME = "moji_cashier_visit_session_prefs"
+        private const val KEY_VISIT_SEQ = "visit_sequence"
+        private const val KEY_ACTIVE_VISIT_ID = "active_visit_id"
+        private const val KEY_ACTIVE_PKG = "active_package"
+        private const val KEY_COMPLETED_ACT = "completed_activity"
+        private const val KEY_HAS_DISPATCHED = "has_dispatched"
+        private const val KEY_PAID_CENTS = "paid_cents"
+        private const val KEY_DISCOUNT_CENTS = "discount_cents"
+        private const val KEY_HAS_ORDER_NO = "has_explicit_order_no"
+        private const val KEY_MERCHANT_HINT = "merchant_hint"
+        private const val KEY_DISPATCHED_AT = "dispatched_at_ms"
+    }
+
+    override fun load(): PersistedCashierCompletionState {
+        return PersistedCashierCompletionState(
+            visitSequence = prefs.getLong(KEY_VISIT_SEQ, 0L),
+            activeVisitId = prefs.getLong(KEY_ACTIVE_VISIT_ID, 0L),
+            activePackage = prefs.getString(KEY_ACTIVE_PKG, "").orEmpty(),
+            completedActivity = prefs.getString(KEY_COMPLETED_ACT, "").orEmpty(),
+            hasDispatchedInCurrentVisit = prefs.getBoolean(KEY_HAS_DISPATCHED, false),
+            paidCents = prefs.getLong(KEY_PAID_CENTS, 0L),
+            discountCents = prefs.getLong(KEY_DISCOUNT_CENTS, 0L),
+            hasExplicitOrderNo = prefs.getBoolean(KEY_HAS_ORDER_NO, false),
+            merchantHint = prefs.getString(KEY_MERCHANT_HINT, "").orEmpty(),
+            dispatchedAtMillis = prefs.getLong(KEY_DISPATCHED_AT, 0L)
+        )
+    }
+
+    override fun save(state: PersistedCashierCompletionState) {
+        prefs.edit()
+            .putLong(KEY_VISIT_SEQ, state.visitSequence)
+            .putLong(KEY_ACTIVE_VISIT_ID, state.activeVisitId)
+            .putString(KEY_ACTIVE_PKG, state.activePackage)
+            .putString(KEY_COMPLETED_ACT, state.completedActivity)
+            .putBoolean(KEY_HAS_DISPATCHED, state.hasDispatchedInCurrentVisit)
+            .putLong(KEY_PAID_CENTS, state.paidCents)
+            .putLong(KEY_DISCOUNT_CENTS, state.discountCents)
+            .putBoolean(KEY_HAS_ORDER_NO, state.hasExplicitOrderNo)
+            .putString(KEY_MERCHANT_HINT, state.merchantHint)
+            .putLong(KEY_DISPATCHED_AT, state.dispatchedAtMillis)
+            .apply()
+    }
+
+    override fun clearActiveSession(keepVisitSequence: Long) {
+        prefs.edit()
+            .putLong(KEY_VISIT_SEQ, keepVisitSequence)
+            .remove(KEY_ACTIVE_VISIT_ID)
+            .remove(KEY_ACTIVE_PKG)
+            .remove(KEY_COMPLETED_ACT)
+            .putBoolean(KEY_HAS_DISPATCHED, false)
+            .remove(KEY_PAID_CENTS)
+            .remove(KEY_DISCOUNT_CENTS)
+            .remove(KEY_HAS_ORDER_NO)
+            .remove(KEY_MERCHANT_HINT)
+            .remove(KEY_DISPATCHED_AT)
+            .apply()
+    }
+}
+
 /**
- * 收银台单次访问会话防滞留、多任务往返防重与立减动画刷新追踪器（`AC-1` / `AC-2` / `AC-5`）：
- * 1. 同一收银台访问（Visit）内停留、上下滚动推荐区，或未点击「完成/关闭」直接切去桌面、微信聊天主任务、打开默记查看账单并在 10 分钟内多次切回同一未关闭完成页（核心商户+实付+优惠未变且未经历新支付前置信号），复用原 `visitId` 静默拦截（`0` 新增入账、`0` 新增通知）；
+ * 收银台单次访问会话防滞留、跨时段多任务/锁屏往返防重与立减动画刷新追踪器（`AC-1` / `AC-2` / `AC-5`）：
+ * 1. 同一收银台访问（Visit）内停留、上下滚动推荐区，或未点击「完成/关闭」直接锁屏、切去桌面、微信聊天主任务、打开默记查看账单并在 4 小时内多次切回同一未关闭完成页（核心商户+实付+优惠未变且未经历新支付前置信号），复用原 `visitId` 静默拦截（`0` 新增入账、`0` 新增通知），并将最近已派发完成签名持久化防服务重连重记；
  * 2. 首帧录了原价（无立减优惠）、紧接着立减动画完成刷出更低实付金额与优惠金额时，放行触发协调器原位立减校准；
  * 3. 若用户在同一页面展开露出了此前未出现的订单号，放行触发原位单号补全；
  * 4. 一旦经历任意新支付前置信号（待付款收银台词 `确认付款/立即支付`、密码/生物核身窗口或密码节点、发起支付桥接页 `WalletBrandUI/BaseScanUI`、关闭收银台返回宿主 `AppBrandUI*` / `WebViewUI` / 电商宿主），立即重置会话并分配新 `visitId`，确保连续两笔同金额真实消费 100% 独立入账。
  */
-internal class CashierVisitSessionTracker {
+internal class CashierVisitSessionTracker(
+    initialPersistence: CashierSessionPersistence? = null
+) {
     data class LiveCashierDispatchDecision(
         val shouldDispatch: Boolean,
         val visitId: Long,
         val sessionAction: String = "",
         val lastResetReason: String = ""
     )
+
+    private var persistence: CashierSessionPersistence? = initialPersistence
 
     private var visitSequence: Long = 0L
 
@@ -75,6 +163,75 @@ internal class CashierVisitSessionTracker {
     private var lastMerchantHint: String = ""
     private var lastDispatchedAtMillis: Long = 0L
 
+    init {
+        if (initialPersistence != null) {
+            restoreFromPersistenceIfIdle(initialPersistence)
+        }
+    }
+
+    @Synchronized
+    fun attachPersistence(store: CashierSessionPersistence) {
+        persistence = store
+        restoreFromPersistenceIfIdle(store)
+    }
+
+    @Synchronized
+    private fun restoreFromPersistenceIfIdle(store: CashierSessionPersistence) {
+        val loaded = runCatching { store.load() }.getOrNull() ?: return
+        if (loaded.visitSequence > visitSequence) {
+            visitSequence = loaded.visitSequence
+        }
+        if (activeVisitId == 0L &&
+            !hasDispatchedInCurrentVisit &&
+            loaded.hasDispatchedInCurrentVisit &&
+            loaded.activeVisitId > 0L &&
+            loaded.activePackage.isNotBlank() &&
+            loaded.paidCents > 0L
+        ) {
+            activeVisitId = loaded.activeVisitId
+            if (activeVisitId > visitSequence) {
+                visitSequence = activeVisitId
+            }
+            activePackage = loaded.activePackage
+            completedActivity = loaded.completedActivity
+            hasDispatchedInCurrentVisit = true
+            leftCashierWindow = true
+            lastPaidCents = loaded.paidCents
+            lastDiscountCents = loaded.discountCents
+            lastHasExplicitOrderNo = loaded.hasExplicitOrderNo
+            lastMerchantHint = loaded.merchantHint
+            lastDispatchedAtMillis = loaded.dispatchedAtMillis
+            lastResetReason = "从持久化恢复未关闭收银台防重签名"
+        }
+    }
+
+    private fun persistCurrentState() {
+        val store = persistence ?: return
+        runCatching {
+            store.save(
+                PersistedCashierCompletionState(
+                    visitSequence = visitSequence,
+                    activeVisitId = activeVisitId,
+                    activePackage = activePackage,
+                    completedActivity = completedActivity,
+                    hasDispatchedInCurrentVisit = hasDispatchedInCurrentVisit,
+                    paidCents = lastPaidCents,
+                    discountCents = lastDiscountCents,
+                    hasExplicitOrderNo = lastHasExplicitOrderNo,
+                    merchantHint = lastMerchantHint,
+                    dispatchedAtMillis = lastDispatchedAtMillis
+                )
+            )
+        }
+    }
+
+    @Synchronized
+    fun onServiceDisconnected() {
+        if (activeVisitId != 0L && hasDispatchedInCurrentVisit) {
+            leftCashierWindow = true
+        }
+    }
+
     @Synchronized
     fun resetSession(reason: String = "手动或状态重置"): Boolean {
         val hadActive = activeVisitId != 0L || hasDispatchedInCurrentVisit
@@ -89,6 +246,7 @@ internal class CashierVisitSessionTracker {
         lastMerchantHint = ""
         lastDispatchedAtMillis = 0L
         lastResetReason = reason
+        runCatching { persistence?.clearActiveSession(keepVisitSequence = visitSequence) }
         return hadActive
     }
 
@@ -184,6 +342,7 @@ internal class CashierVisitSessionTracker {
     ): LiveCashierDispatchDecision {
         if (forceManual) {
             val manualVisitId = ++visitSequence
+            persistCurrentState()
             return LiveCashierDispatchDecision(
                 shouldDispatch = true,
                 visitId = manualVisitId,
@@ -195,7 +354,7 @@ internal class CashierVisitSessionTracker {
             lastDispatchedAtMillis > 0L &&
             nowMillis - lastDispatchedAtMillis > REENTRY_TTL_MS
         ) {
-            resetSession("超过10分钟会话防重TTL")
+            resetSession("超过4小时会话防重TTL")
         }
 
         val (paidCents, discountCents) = extractQuickCashierPaidAndDiscountCents(rawText)
@@ -227,6 +386,7 @@ internal class CashierVisitSessionTracker {
                     leftCashierWindow = false
                     lastHasExplicitOrderNo = true
                     lastDispatchedAtMillis = nowMillis
+                    persistCurrentState()
                     return LiveCashierDispatchDecision(
                         shouldDispatch = true,
                         visitId = activeVisitId,
@@ -261,6 +421,7 @@ internal class CashierVisitSessionTracker {
             lastHasExplicitOrderNo = hasExplicitOrderNo
             lastMerchantHint = merchantHint
             lastDispatchedAtMillis = nowMillis
+            persistCurrentState()
             return LiveCashierDispatchDecision(
                 shouldDispatch = true,
                 visitId = activeVisitId,
@@ -282,6 +443,7 @@ internal class CashierVisitSessionTracker {
             if (hasExplicitOrderNo) lastHasExplicitOrderNo = true
             if (merchantHint.isNotBlank()) lastMerchantHint = merchantHint
             lastDispatchedAtMillis = nowMillis
+            persistCurrentState()
             return LiveCashierDispatchDecision(
                 shouldDispatch = true,
                 visitId = activeVisitId,
@@ -299,7 +461,7 @@ internal class CashierVisitSessionTracker {
     }
 
     companion object {
-        const val REENTRY_TTL_MS = 10 * 60_000L
+        const val REENTRY_TTL_MS = 4 * 60 * 60_000L
 
         private val DISCOUNT_QUICK_REGEX = Regex(
             """(?:百次立减|随机立减|笔笔立减|支付立减|银行卡立减|碰一下立减|官方立减|支付优惠|立减优惠|已优惠|共减|优惠|立减|抵扣|减免)\s*(?:[:：,，\s]|\|)*\s*(?:[-−]\s*)?(?:¥|￥)?\s*(?:[-−]\s*)?([0-9]{1,5}(?:\.[0-9]{1,2})?)\s*元?"""
@@ -310,10 +472,12 @@ internal class CashierVisitSessionTracker {
         private val CURRENCY_QUICK_REGEX = Regex(
             """(?:¥|￥)\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)|([0-9]{1,7}(?:\.[0-9]{1,2})?)\s*元"""
         )
-        private val DISCOUNT_TOKEN_HINTS = listOf("优惠", "立减", "抵扣", "减免", "补贴", "红包", "代金券")
+        private val DISCOUNT_TOKEN_HINTS = listOf("优惠", "立减", "抵扣", "减免", "补贴", "红包", "代金券", "满减券", "待领取")
         private val QUICK_MERCHANT_IGNORE_EXACT = setOf(
             "支付成功", "付款成功", "交易成功", "扣款成功", "转账成功", "收款成功", "代付成功",
-            "完成", "关闭", "返回", "更多", "返回商家", "返回商户", "返回应用", "完成付款", "付款完成",
+            "你已收款", "资金已存入零钱", "你已收款，资金已存入零钱", "查看零钱",
+            "完成", "关闭", "返回", "更多", "主页", "会员", "服务", "客服", "联系", "个人", "商户",
+            "返回商家", "返回商户", "返回应用", "完成付款", "付款完成",
             "点击给商家对账", "给商家对账", "出示给商家", "查看订单", "进入小程序",
             "支付方式", "付款方式", "收款方式", "扣款方式", "商品", "商品说明", "收款方", "商户全称",
             "微信支付", "微信", "零钱", "零钱通", "支付宝", "余额宝", "花呗", "蚂蚁花呗", "白条"
@@ -571,6 +735,13 @@ open class PaymentAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isConnectedFlow.value = true
+        runCatching {
+            val sp = applicationContext.getSharedPreferences(
+                SharedPrefsCashierSessionPersistence.PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            cashierVisitTracker.attachPersistence(SharedPrefsCashierSessionPersistence(sp))
+        }
         runCatching {
             val info = serviceInfo ?: AccessibilityServiceInfo()
             info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -1174,7 +1345,7 @@ open class PaymentAccessibilityService : AccessibilityService() {
             sessionResetReason = visitDecision.lastResetReason
             if (!visitDecision.shouldDispatch) {
                 val blockReasonText = if (visitDecision.sessionAction == "REUSED_UNCLOSED_MULTITASK_BLOCK") {
-                    "10分钟内多任务切回未关闭支付完成页，复用会话(visit=${visitDecision.visitId})静默防重拦截"
+                    "4小时内多任务/锁屏切回未关闭支付完成页，复用会话(visit=${visitDecision.visitId})静默防重拦截"
                 } else {
                     "同一收银台会话(visit=${visitDecision.visitId})内停留或滚动复扫防重拦截"
                 }
@@ -1933,7 +2104,7 @@ open class PaymentAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         clearScheduledProbes()
-        cashierVisitTracker.resetSession()
+        cashierVisitTracker.onServiceDisconnected()
         stablePageDedupTracker.clear()
         windowActivities.clear()
         windowPackages.clear()
@@ -1946,7 +2117,7 @@ open class PaymentAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         clearScheduledProbes()
-        cashierVisitTracker.resetSession()
+        cashierVisitTracker.onServiceDisconnected()
         stablePageDedupTracker.clear()
         windowActivities.clear()
         windowPackages.clear()

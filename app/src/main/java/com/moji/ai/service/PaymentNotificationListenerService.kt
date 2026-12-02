@@ -20,9 +20,11 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         "android"
     )
 
+    private val groupSummaryCountRegex = Regex("""^\d+\s*(?:条|个|封)(?:新)?(?:通知|消息|未读消息)$""")
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
-        if (sbn == null) return
+        if (sbn == null || sbn.isOngoing) return
         val pkg = sbn.packageName ?: return
         if (pkg == packageName || pkg in ignoredPackages || pkg.startsWith("com.moji.ai")) return
 
@@ -30,13 +32,19 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         if (!app.aiConfigManager.getConfig().enableNotificationCapture) return
         if (!CaptureAppWhitelistManager.isNotificationAllowed(pkg, this)) return
 
-        val extras = sbn.notification?.extras ?: return
+        val notification = sbn.notification ?: return
+        val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
 
         val content = if (bigText.length > text.length) bigText else text
         if (title.isEmpty() && content.isEmpty()) return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0 &&
+            (content.isEmpty() || groupSummaryCountRegex.matches(content))
+        ) {
+            return
+        }
 
         val combined = "$title | $content"
         app.captureCoordinator.onRawFinancialEventCaptured(
